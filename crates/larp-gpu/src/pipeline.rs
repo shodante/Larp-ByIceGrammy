@@ -953,6 +953,14 @@ pub(crate) mod host;
 mod make;
 pub(crate) mod samplers;
 
+/// Host pipelines since the start: compiled (no blob, or one the host
+/// refused), created from their blobs, and of those made on a title thread
+/// that waited for them (`crate::cpuline`'s line).
+pub(crate) fn made_counts() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::made_here()]
+}
+
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {

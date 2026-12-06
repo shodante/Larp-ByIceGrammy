@@ -1611,6 +1611,7 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_MISSED, 1);
             return None;
         };
         if s.key != *key {
@@ -1629,6 +1630,7 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_FOUND, 1);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -1703,7 +1705,20 @@ impl Store {
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let mut asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        // `LARP_KEPT_TRIM=reserve`: ask the heaps for no more free space
+        // than the reserve. With the use past the target from other pools
+        // the figure above asks for more free space than the heaps can
+        // give, and every kept texture went each frame while the use did
+        // not fall (a laptop run: 16,000 to 32,000 dropped in 30 s, 1.5 GB,
+        // with the use rising from 4.7 to 5.3 GB all the same): a dropped
+        // texture's piece stays in its heap. Capped, the next textures
+        // still find the reserve free (no heap is made for them) and the
+        // rest stays kept, to be found again with no read, detiling or
+        // upload.
+        if kept_trim_reserve() {
+            asked = asked.min(f.reserve());
+        }
         if asked == 0 {
             return;
         }
@@ -1785,6 +1800,19 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+
+/// Whether the kept textures are dropped only down to the budget's reserve
+/// of free space (`LARP_KEPT_TRIM=reserve`, [`Store::trim`]); otherwise
+/// (`budget`, the default) as far as the use past the target asks.
+fn kept_trim_reserve() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_KEPT_TRIM").is_ok_and(|v| v.trim().eq_ignore_ascii_case("reserve"));
+        tracing::info!(mode = if on { "reserve" } else { "budget" }, "kept mip textures: dropped down to (LARP_KEPT_TRIM)");
+        on
+    })
+}
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
