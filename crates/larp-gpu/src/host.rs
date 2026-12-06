@@ -2363,7 +2363,8 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+// Ice Grammy's laptop: 32 places (was 8), so fewer holds take the lock.
+const HELD_LATELY: usize = 32;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
