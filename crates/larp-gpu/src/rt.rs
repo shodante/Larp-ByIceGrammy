@@ -2181,6 +2181,14 @@ fn post_asks(d: u64) -> Vec<u64> {
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
+    // `LARP_RT_OFF=1`: the title's prebuilt (dehydrated) bottom levels are not built either,
+    // as the ones it sizes (`prebuild`): their blocks are reserved buffers, so one never built
+    // in maps no memory, and a top level's instance naming one gets mask 0.
+    if rt_off() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("LARP_RT_OFF: the title's prebuilt ray-tracing structures are not built"));
+        return;
+    }
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
     let mut jobs = Vec::new();
@@ -2662,6 +2670,18 @@ fn host_inputs(
 /// ray tracing ([`ready`]): the console library answers ([`crate::bvh`]). The stream
 /// description (the console's, of a dehydrated structure) is null at every call the title
 /// makes; one that is not is said once, counted and not read.
+/// Whether `LARP_RT_OFF` asks for no bottom levels ([`prebuild`]); said once.
+fn rt_off() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_OFF").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("LARP_RT_OFF: no bottom-level ray-tracing structures are made; rays meet nothing");
+        }
+        on
+    })
+}
+
 pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let Some(ready) = ready() else {
         C[C_PREBUILD_CONSOLE].fetch_add(1, Ordering::Relaxed);
@@ -2677,6 +2697,14 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
                  inputs, the description not read"
             );
         });
+    }
+    // `LARP_RT_OFF=1`: every bottom level is answered 0, the title's own word for no
+    // structure (as for inputs the layer does not build): it allocates and builds none, and
+    // its top levels name none, so their instances get mask 0 and rays meet nothing. Saves
+    // the bottom levels' card memory and their builds; what the title traces shows as missed.
+    if rt_off() && header(inputs).is_ok_and(|h| !h.top) {
+        C[C_PREBUILD_BOTTOM].fetch_add(1, Ordering::Relaxed);
+        return Some([0; 3]);
     }
     let stand_in = ready.empty_gpu;
     let sized = header(inputs).and_then(|h| {

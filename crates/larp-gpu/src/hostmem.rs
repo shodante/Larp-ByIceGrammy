@@ -189,6 +189,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
     tag(resource, pool, place_of(heap), bytes);
+    prioritize(pool, place_of(heap), resource);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -197,6 +198,51 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    prioritize(pool, place_of(&desc.Properties), heap);
+}
+
+/// The residency priority of a pool's memory on the card: what every frame
+/// reads (render targets, geometry, binding, the fed graphics heap, the
+/// alias pool, frame generation's and sharpening's textures) is high, the
+/// rest normal (streamed textures, ray tracing, title memory copies). With
+/// all at one priority, a use past the budget has the system move any of it
+/// to the PC's memory ("shared"), a render target as soon as a texture
+/// nobody draws; with these, the normal ones go first. `None`: left as made.
+fn priority_of(pool: Pool) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    match pool {
+        Pool::Textures
+        | Pool::Geometry
+        | Pool::Bind
+        | Pool::FedHeap
+        | Pool::AliasPool
+        | Pool::FrameGen
+        | Pool::Sharpen => Some(D3D12_RESIDENCY_PRIORITY_HIGH),
+        _ => None,
+    }
+}
+
+/// Sets `object`'s residency priority by its pool ([`priority_of`]), for
+/// memory on the card; `LARP_RESIDENCY_PRIORITY=0` turns it off.
+fn prioritize(pool: Pool, place: Place, object: &impl Interface) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RESIDENCY_PRIORITY").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "memory account: residency priority high for what every frame reads (LARP_RESIDENCY_PRIORITY)");
+        on
+    });
+    if !on || place != Place::Card {
+        return;
+    }
+    let Some(priority) = priority_of(pool) else { return };
+    let Some(host) = crate::host::host() else { return };
+    let (Ok(device), Ok(pageable)) = (host.device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    // SAFETY: one live object and one priority, both arrays of one.
+    if let Err(e) = unsafe { device.SetResidencyPriority(1, &Some(pageable), &priority) } {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(error = %e, "memory account: a residency priority was refused (said once)"));
+    }
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -380,7 +426,8 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    // Info in every build (was debug): the line every EVERY, to measure memory changes.
+    if !tracing::enabled!(tracing::Level::INFO) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
@@ -430,7 +477,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
