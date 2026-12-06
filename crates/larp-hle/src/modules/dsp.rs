@@ -72,6 +72,8 @@ impl Complex {
 }
 
 struct FftPlan {
+    /// The full 2048-point transform's (the tests' reference).
+    #[cfg_attr(not(test), allow(dead_code))]
     bit_rev: [u16; FFT_SIZE],
     /// Bit reversal of a half-size (1024-point) transform.
     bit_rev_half: [u16; HALF_BINS],
