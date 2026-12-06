@@ -785,6 +785,43 @@ mod tests {
         }
     }
 
+    /// Ice Grammy's laptop: Opus decode speed, to compare builds
+    /// (`cargo test --release -p larp-hle bench_opus -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_opus() {
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut seed = 1u32;
+        let packets: Vec<Vec<u8>> = (0..500)
+            .map(|p| {
+                let pcm: Vec<f32> = (0..960 * 2)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let t = (p * 960 + i / 2) as f32 / 48_000.0;
+                        (t * (200.0 + p as f32 * 7.0) * std::f32::consts::TAU).sin() * 0.4
+                            + (seed >> 8) as f32 / 16_777_216.0 * 0.1
+                    })
+                    .collect();
+                let mut out = [0u8; 1500];
+                let n = encoder.encode(&pcm, 960, &mut out).unwrap();
+                out[..n].to_vec()
+            })
+            .collect();
+        let mut decoder = OpusDecoder::new(48_000, 2).unwrap();
+        let mut pcm = vec![0f32; MAX_FRAMES * 2];
+        let mut best = f64::MAX;
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            for _ in 0..4 {
+                for p in &packets {
+                    std::hint::black_box(decoder.decode(p, MAX_FRAMES, &mut pcm).unwrap());
+                }
+            }
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        println!("opus: {:.2} us per 20 ms stereo packet", best * 1e6 / 2000.0);
+    }
+
     #[test]
     fn the_converter_follows_its_pitch() {
         // Pitch 1: the input as it is (behind by the one frame it needs).
