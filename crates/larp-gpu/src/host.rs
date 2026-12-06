@@ -13565,7 +13565,14 @@ impl Meter {
                     freed[1],
                 );
             }
-            tracing::debug!(
+            // Ice Grammy's laptop: at info, with the pass's parts (ms a frame).
+            let parts: [f64; 4] =
+                std::array::from_fn(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / line_frames.max(1.0));
+            tracing::info!(
+                "heap pass parts per frame: finding {:.2} ms, looking {:.2} ms, spans {:.2} ms, refreshing {:.2} ms",
+                parts[0], parts[1], parts[2], parts[3]
+            );
+            tracing::info!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
