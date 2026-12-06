@@ -1016,6 +1016,24 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    // In every build, only when something was refused: a release build
+    // shows no debug line, and a refusal for the budget sets
+    // `g_mem_stream_starved`, which a stall of seconds may follow.
+    if c[REFUSED_BUDGET] > 0.0 || c[REFUSED_ROOM] > 0.0 {
+        let t = title();
+        // SAFETY: the title's counters, eight bytes each in its image; read
+        // without its lock, for the log (as in the debug line below).
+        let (used, budget) =
+            unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
+        tracing::info!(
+            "streamed memory: refused per frame {:.2} for the budget, {:.2} for room in the arena; in use {:.1} MB \
+             of a budget of {:.1} MB (g_mem_stream_pool_used)",
+            c[REFUSED_BUDGET],
+            c[REFUSED_ROOM],
+            used as f64 / (1 << 20) as f64,
+            budget as f64 / (1 << 20) as f64,
+        );
+    }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }

@@ -61,6 +61,9 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// When a budgeted wait first dropped a draw with this pipeline
+    /// ([`drop_window_open`]), ms since [`since_start_ms`]'s start plus 1; 0: never.
+    first_drop_ms: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -86,6 +89,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_drop_ms: AtomicU64::new(0),
             base: None,
         }
     }
@@ -105,6 +109,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_drop_ms: AtomicU64::new(0),
             base: Some(base.clone()),
         }
     }
@@ -493,7 +498,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            // Ice Grammy: LARP_PIPELINE_DROP_MS lets it drop for a window after its first drop.
+            !drop_window_open(p),
             pipeline_wait_budget(),
         ) {
             BudgetedWait::SkipQuadVariant => {
@@ -505,6 +511,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
+                    let _ = p.first_drop_ms.compare_exchange(0, since_start_ms() + 1, Ordering::Relaxed, Ordering::Relaxed);
                     // This pipeline has now lost a draw to the budget once;
                     // the next ask waits in full (below), so an unknown
                     // one-time draw can only be lost once, never forever.
@@ -544,6 +551,37 @@ fn budgeted_wait(
         Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+/// Milliseconds since the first call.
+fn since_start_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Whether a budgeted wait may still drop a draw with `p` (the title's thread then goes on
+/// and the workers make it) rather than wait for it in full: until `LARP_PIPELINE_DROP_MS`
+/// (default 0: only the first drop, upstream's #335) have passed since its first drop. A
+/// one-time draw is lost at its first drop either way; a window of seconds turns a compile
+/// of 1-3 s on a title thread (the whole frame stopped, "not responding") into an object
+/// missing for that long. Lasting pipelines never drop ([`Pending::lasting`]).
+fn drop_window_open(p: &Pending) -> bool {
+    static WINDOW: OnceLock<u64> = OnceLock::new();
+    let window = *WINDOW.get_or_init(|| {
+        let ms = std::env::var("LARP_PIPELINE_DROP_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64);
+        if ms > 0 {
+            tracing::info!(ms, "pipelines: a pipeline being made may drop its draws this long before they wait (LARP_PIPELINE_DROP_MS)");
+        }
+        ms
+    });
+    let first = p.first_drop_ms.load(Ordering::Relaxed);
+    if first == 0 {
+        return true;
+    }
+    if window == 0 {
+        return false;
+    }
+    since_start_ms() + 1 - first < window
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -933,6 +971,11 @@ fn make_here(p: &Pending) {
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
 static MADE_HERE: AtomicU64 = AtomicU64::new(0);
+
+/// [`MADE_HERE`] now.
+pub(super) fn made_here() -> u64 {
+    MADE_HERE.load(Ordering::Relaxed)
+}
 /// Title threads making a pipeline now ([`make_here`]), workers making one
 /// now, and workers started ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
@@ -1069,7 +1112,15 @@ fn queue(p: &Arc<Pending>) {
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    LISTED.call_once(|| {
+        if prewarm_mode() != Prewarm::Off {
+            listed();
+        } else {
+            // Without the listed ones the bar still shows what the title waits for.
+            LISTED_QUEUED.store(true, Ordering::Relaxed);
+            progress();
+        }
+    });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     queue(&p);
@@ -1087,9 +1138,52 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// keys a previous draw requested. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
+/// `LARP_PREWARM`: what is done at the start with the pipelines of
+/// earlier runs. `hold` (default): all are made, the title held at its menu
+/// meanwhile. `background`: all are made, the title not held (the ones it
+/// asks for before they are made are made then). `off`: none, each made
+/// when the title first asks for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prewarm {
+    Hold,
+    Background,
+    Off,
+}
+
+fn prewarm_mode() -> Prewarm {
+    static MODE: OnceLock<Prewarm> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_PREWARM").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "off" | "0" => Prewarm::Off,
+            "background" | "bg" => Prewarm::Background,
+            _ => Prewarm::Hold,
+        };
+        if mode != Prewarm::Hold {
+            tracing::info!(
+                mode = if mode == Prewarm::Off { "off" } else { "background" },
+                "pipelines: the title is not held at its menu (LARP_PREWARM)"
+            );
+        }
+        mode
+    })
+}
+
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+    let background = prewarm_mode() == Prewarm::Background;
+    if background {
+        // Nothing waits for the listed ones: the hold has nothing to end.
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+    } else {
+        HOLD.store(true, Ordering::Relaxed);
+    }
+    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
+        let put = |p: &Arc<Pending>| {
+            if background {
+                trickle(p);
+            } else {
+                queue(p);
+            }
+        };
         let began = Instant::now();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
@@ -1106,10 +1200,10 @@ fn listed() {
                 return;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
-            queue(&p);
+            put(&p);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
+                put(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
         });
@@ -1128,6 +1222,67 @@ fn listed() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
     progress();
+}
+
+/// `LARP_PREWARM=background`: a listed pipeline is handed to the workers
+/// only while fewer than [`trickle_depth`] are queued or being made in all
+/// and the title is not waiting for every one ([`wait_until_all_made`]), so
+/// the listed ones never stand before the title's own creations (which it
+/// may wait for) and take one or two processors at most.
+fn trickle(p: &Arc<Pending>) {
+    while WAITING.load(Ordering::Relaxed) >= trickle_depth() || AT_PHASES.load(Ordering::Relaxed) || title_busy() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    queue(p);
+}
+
+/// `LARP_PREWARM_IDLE_MS=n` (default 0: off): the listed pipelines wait
+/// ([`trickle`]) while the title's frames take longer than `n` ms (frames
+/// counted over half a second or more): in play the processor is the
+/// limit (a laptop: the title's main thread 58-73 ms of a 60 ms frame, 9.6
+/// processors busy, a pipeline worker 25 ms a frame), and a pipeline the
+/// title asks for is made all the same (it does not trickle). At its menus
+/// and loading screens, and in a quiet frame rate, they go on.
+fn title_busy() -> bool {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = std::env::var("LARP_PREWARM_IDLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64);
+        if ms > 0 {
+            tracing::info!(ms, "pipelines: listed ones wait while the title's frames take longer (LARP_PREWARM_IDLE_MS)");
+        }
+        ms
+    });
+    if ms == 0 {
+        return false;
+    }
+    // (when the window began, the frame then, the answer of the last window)
+    static WINDOW: std::sync::Mutex<Option<(Instant, u64, bool)>> = std::sync::Mutex::new(None);
+    static PAUSED: AtomicU64 = AtomicU64::new(0);
+    let mut w = WINDOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let frame = crate::frame::current();
+    let Some((began, first, busy)) = *w else {
+        *w = Some((Instant::now(), frame, false));
+        return false;
+    };
+    let elapsed = began.elapsed();
+    if elapsed < Duration::from_millis(500) {
+        return busy;
+    }
+    let frames = frame.saturating_sub(first);
+    let now_busy = frames > 0 && elapsed.as_millis() as u64 > ms * frames;
+    if now_busy && !busy && PAUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(ms, "pipelines: the listed ones wait, the title's frames are slow (said once)");
+    }
+    *w = Some((Instant::now(), frame, now_busy));
+    now_busy
+}
+
+/// `LARP_PREWARM_DEPTH` (1-16, default 2): how many may be in the workers' hands at once ([`trickle`]).
+fn trickle_depth() -> u64 {
+    static DEPTH: OnceLock<u64> = OnceLock::new();
+    *DEPTH.get_or_init(|| {
+        std::env::var("LARP_PREWARM_DEPTH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2u64).clamp(1, 16)
+    })
 }
 
 /// Whether [`listed`] has queued all it had.

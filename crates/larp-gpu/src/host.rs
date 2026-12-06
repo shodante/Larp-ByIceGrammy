@@ -1302,8 +1302,14 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
 static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn submitting(phase: u64, lists: usize) {
+    let now = now_us();
+    crate::cpuline::phase_left(
+        SUBMITTING[0].load(Ordering::Relaxed),
+        now.saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)),
+        thread_id(),
+    );
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
-    SUBMITTING[2].store(now_us(), Ordering::Relaxed);
+    SUBMITTING[2].store(now, Ordering::Relaxed);
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
@@ -2103,6 +2109,23 @@ fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
+        // `LARP_DRIVER_BACKGROUND=off` stops it, for a host whose processor
+        // is the frame's limit (a laptop: 6-10 processors busy with it, the
+        // frame from 35 to 55-63 ms while they ran, in one run).
+        if std::env::var("LARP_DRIVER_BACKGROUND").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off")) {
+            let stopped = device.cast::<ID3D12Device6>().and_then(|d6| {
+                d6.SetBackgroundProcessingMode(
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS,
+                    None,
+                    None,
+                )
+            });
+            match stopped {
+                Ok(()) => tracing::info!("host device: the driver's background shader work is off (LARP_DRIVER_BACKGROUND=off)"),
+                Err(e) => tracing::warn!(error = %e, "host device: the driver's background work could not be turned off"),
+            }
+        }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -13253,6 +13276,7 @@ impl Meter {
         let busy = card_clock_line(frames, ms);
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        crate::cpuline::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -15284,6 +15308,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
+        // Windows' "not responding" overlay and its "close the program" choice come when the
+        // window answers no message for 5 s, which a first-run pipeline compile on a title
+        // thread or a long load does while the title is fine: they are not shown.
+        DisableProcessWindowsGhosting();
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,

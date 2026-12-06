@@ -537,6 +537,12 @@ impl Key {
     }
 }
 
+/// The store's key bytes for a request from `file`, for the RAM cache
+/// (`super::ram`): what decides the decoded bytes.
+pub(crate) fn key_bytes(file: &FileId, request: &Request) -> [u8; KEY] {
+    Key::of(file, request).0
+}
+
 /// A request the store could serve or keep.
 pub(crate) struct Wanted<'a> {
     key: Key,

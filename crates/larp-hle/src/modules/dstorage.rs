@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod ram;
 mod stats;
 mod store;
 
@@ -457,7 +458,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        lower_priority();
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
@@ -466,6 +470,26 @@ fn scheduler() -> Option<&'static Scheduler> {
         larp_gpu::on_report(stats::report);
     });
     Some(scheduler)
+}
+
+/// (Ice Grammy) `LARP_DSTORAGE_PRIORITY=below`: the workers run below normal
+/// priority, so when every core is busy the title's threads (which make
+/// the frame) go first and the reads and decodes wait a little. In the
+/// city the workers' inflate and copies were about two cores' worth.
+fn lower_priority() {
+    static BELOW: OnceLock<bool> = OnceLock::new();
+    let below = *BELOW.get_or_init(|| {
+        let on = std::env::var("LARP_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("below"));
+        if on {
+            tracing::info!("dstorage: workers below normal priority (LARP_DSTORAGE_PRIORITY)");
+        }
+        on
+    });
+    if below {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: the current thread's pseudo handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
 }
 
 impl Scheduler {
@@ -966,6 +990,19 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // (Ice Grammy) The RAM cache ([`ram`]): the same request decoded before is
+    // one copy, with no read and no decode.
+    let ram_key = ram::key(request, file_id(request));
+    if let Some(bytes) = ram_key.as_ref().and_then(ram::get) {
+        let n = bytes.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Stored);
+    }
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
@@ -983,6 +1020,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 out[..n].copy_from_slice(&bytes[..n]);
+                if let Some(k) = ram_key {
+                    ram::put(k, &out[..n]);
+                }
                 Ok(n)
             })
         })?;
@@ -995,6 +1035,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             let n = unpack(request, bc, tables, &source, out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+            }
+            if let Some(k) = ram_key {
+                ram::put(k, &out[..n]);
             }
             Ok(n)
         })
