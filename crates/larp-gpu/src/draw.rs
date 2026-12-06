@@ -1823,6 +1823,23 @@ impl Picks {
     }
 }
 
+/// Ice Grammy's laptop: one slot's look of the heap pass (`State::heap_buffers`),
+/// on any thread: its host slot made from the title's record, and the host
+/// copy its buffer view reads. `heap`: the address of the views' heap, alive
+/// while the pass waits for the looks.
+#[cfg(not(feature = "diagnostics"))]
+fn look_slot(&index: &u32, heap: usize) -> Option<Picked> {
+    // SAFETY: the pass that gave the address waits for every look.
+    let heap = unsafe { &*(heap as *const crate::descriptor::Heap) };
+    let host = heap.host()?;
+    let handle = heap.handle(index)?;
+    let view = host.mirror(index, handle, true)?;
+    crate::descriptor::host::buffer_copy_watched(&view).map(|(found, watch)| {
+        let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
+        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+    })
+}
+
 /// `ranges` in order, those that meet joined.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
@@ -3689,6 +3706,31 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         let t_found = started.elapsed();
+        // Ice Grammy's laptop: many views looked at by helper threads too
+        // (`crate::heappool`); each look stands alone, the pass's own
+        // records are kept here in order.
+        #[cfg(not(feature = "diagnostics"))]
+        let looked: Option<Vec<Option<Picked>>> =
+            if slots.len() >= 64 { crate::heappool::map(&slots, look_slot, std::ptr::from_ref(heap) as usize) } else { None };
+        #[cfg(feature = "diagnostics")]
+        let looked: Option<Vec<Option<Picked>>> = None;
+        if let Some(looked) = looked {
+            for (n, (&index, now)) in slots.iter().zip(looked).enumerate() {
+                let _ = picks.take(index);
+                if alive
+                    && n % 64 == 63
+                    && let Some(why) = crate::descriptor::host::device_removed()
+                {
+                    alive = false;
+                    GONE.store(true, Ordering::Relaxed);
+                    tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made (with helpers)");
+                    crate::host::log_removal_context();
+                }
+                if let Some(now) = now {
+                    picks.put(index, now);
+                }
+            }
+        } else {
         for (n, &index) in slots.iter().enumerate() {
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
@@ -3776,6 +3818,7 @@ impl State {
             if let Some(now) = now {
                 picks.put(index, now);
             }
+        }
         }
         let t_looked = started.elapsed();
         // Per host copy, the span its picked views cover ([`Picks`]' own).
