@@ -1657,6 +1657,9 @@ pub(crate) fn input_report(frames: f64) {
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// Ice Grammy's laptop: the heap pass's microseconds by part: finding the slots,
+/// looking at them, gathering the spans, refreshing the copies.
+pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
@@ -3841,6 +3844,7 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let t_found = started.elapsed();
         for (n, &index) in slots.iter().enumerate() {
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
@@ -3929,6 +3933,7 @@ impl State {
                 picks.put(index, now);
             }
         }
+        let t_looked = started.elapsed();
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
@@ -3944,6 +3949,7 @@ impl State {
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
+        let t_spans = started.elapsed();
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
@@ -3962,6 +3968,10 @@ impl State {
                 }
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+        let t_end = started.elapsed();
+        for (part, d) in HEAP_PASS_PARTS.iter().zip([t_found, t_looked - t_found, t_spans - t_looked, t_end - t_spans]) {
+            part.fetch_add(d.as_micros() as u64, Ordering::Relaxed);
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
