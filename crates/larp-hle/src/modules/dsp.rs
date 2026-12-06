@@ -39,6 +39,7 @@ const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 struct Complex {
     re: f32,
     im: f32,
@@ -72,6 +73,8 @@ impl Complex {
 
 struct FftPlan {
     bit_rev: [u16; FFT_SIZE],
+    /// Bit reversal of a half-size (1024-point) transform.
+    bit_rev_half: [u16; HALF_BINS],
     fwd_twiddles: Vec<Complex>,
     inv_twiddles: Vec<Complex>,
 }
@@ -84,6 +87,10 @@ fn fft_plan() -> &'static FftPlan {
         let shift = u16::BITS - FFT_LOG2;
         for i in 0..FFT_SIZE {
             bit_rev[i] = (i as u16).reverse_bits() >> shift;
+        }
+        let mut bit_rev_half = [0u16; HALF_BINS];
+        for (i, r) in bit_rev_half.iter_mut().enumerate() {
+            *r = (i as u16).reverse_bits() >> (shift + 1);
         }
         let mut fwd_twiddles = Vec::with_capacity(FFT_SIZE - 1);
         let mut inv_twiddles = Vec::with_capacity(FFT_SIZE - 1);
@@ -105,6 +112,7 @@ fn fft_plan() -> &'static FftPlan {
         }
         FftPlan {
             bit_rev,
+            bit_rev_half,
             fwd_twiddles,
             inv_twiddles,
         }
@@ -112,10 +120,19 @@ fn fft_plan() -> &'static FftPlan {
 }
 
 /// In-place radix-2 DIT FFT (unnormalized for both forward and inverse).
+#[cfg(test)]
 fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
+    fft_n(&mut buf[..], &fft_plan().bit_rev, inverse);
+}
+
+/// In-place radix-2 DIT FFT of `buf.len()` points (2048 or 1024), with that
+/// size's bit reversal (unnormalized for both forward and inverse).
+fn fft_n(buf: &mut [Complex], bit_rev: &[u16], inverse: bool) {
     let plan = fft_plan();
-    for i in 0..FFT_SIZE {
-        let j = plan.bit_rev[i] as usize;
+    let size = buf.len();
+    debug_assert_eq!(bit_rev.len(), size);
+    for i in 0..size {
+        let j = bit_rev[i] as usize;
         if i < j {
             buf.swap(i, j);
         }
@@ -125,27 +142,75 @@ fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
     } else {
         &plan.fwd_twiddles
     };
-    for stage in 0..FFT_LOG2 {
-        let half = 1usize << stage;
-        let step = half << 1;
+    let mut half = 1usize;
+    while half < size {
         let twiddles = &twiddles_all[(half - 1)..(half - 1 + half)];
-        for block_start in (0..FFT_SIZE).step_by(step) {
-            for k in 0..half {
-                let i0 = block_start + k;
-                let i1 = i0 + half;
-                let t = buf[i1].mul(twiddles[k]);
-                let u = buf[i0];
-                buf[i0] = Complex {
-                    re: u.re + t.re,
-                    im: u.im + t.im,
+        for block in buf.chunks_exact_mut(half << 1) {
+            let (lo, hi) = block.split_at_mut(half);
+            for ((u, v), w) in lo.iter_mut().zip(hi.iter_mut()).zip(twiddles) {
+                let t = v.mul(*w);
+                let a = *u;
+                *u = Complex {
+                    re: a.re + t.re,
+                    im: a.im + t.im,
                 };
-                buf[i1] = Complex {
-                    re: u.re - t.re,
-                    im: u.im - t.im,
+                *v = Complex {
+                    re: a.re - t.re,
+                    im: a.im - t.im,
                 };
             }
         }
+        half <<= 1;
     }
+}
+
+/// `acc[b] += x[b] * h[b]` for every bin (Ice Grammy's laptop: with AVX2 and FMA
+/// where the processor has them, found once).
+fn mac(acc: &mut [Complex], x: &[Complex], h: &[Complex]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static FAST: OnceLock<bool> = OnceLock::new();
+        if *FAST.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            // SAFETY: the processor has AVX2 and FMA.
+            unsafe { mac_avx2(acc, x, h) };
+            return;
+        }
+    }
+    mac_plain(acc, x, h);
+}
+
+#[inline(always)]
+fn mac_plain(acc: &mut [Complex], x: &[Complex], h: &[Complex]) {
+    for ((a, x), h) in acc.iter_mut().zip(x).zip(h) {
+        x.mul_add_to(*h, a);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mac_avx2(acc: &mut [Complex], x: &[Complex], h: &[Complex]) {
+    use std::arch::x86_64::*;
+    let n = acc.len().min(x.len()).min(h.len());
+    let quads = n / 4;
+    let (pa, px, ph) = (acc.as_mut_ptr().cast::<f32>(), x.as_ptr().cast::<f32>(), h.as_ptr().cast::<f32>());
+    // SAFETY: 4 bins (8 floats) at a time within `n` bins of each slice;
+    // `Complex` is two f32 (re, im) in order.
+    unsafe {
+        for q in 0..quads {
+            let o = q * 8;
+            let xv = _mm256_loadu_ps(px.add(o));
+            let hv = _mm256_loadu_ps(ph.add(o));
+            let av = _mm256_loadu_ps(pa.add(o));
+            // (xr hr - xi hi, xr hi + xi hr)
+            let h_re = _mm256_moveldup_ps(hv);
+            let h_im = _mm256_movehdup_ps(hv);
+            let x_sw = _mm256_permute_ps(xv, 0b10_11_00_01);
+            let t = _mm256_mul_ps(x_sw, h_im);
+            let prod = _mm256_fmaddsub_ps(xv, h_re, t);
+            _mm256_storeu_ps(pa.add(o), _mm256_add_ps(av, prod));
+        }
+    }
+    mac_plain(&mut acc[quads * 4..n], &x[quads * 4..n], &h[quads * 4..n]);
 }
 
 struct ConvolutionState {
@@ -154,6 +219,8 @@ struct ConvolutionState {
     ring: Vec<Complex>,
     ring_head: usize,
     fft_buf: Box<[Complex; FFT_SIZE]>,
+    /// The half-size transforms' buffer.
+    half: Box<[Complex; HALF_BINS]>,
 }
 
 impl ConvolutionState {
@@ -192,48 +259,94 @@ impl ConvolutionState {
             ring: vec![Complex::ZERO; num_partitions * HALF_BINS],
             ring_head: 0,
             fft_buf: Box::new([Complex::ZERO; FFT_SIZE]),
+            half: Box::new([Complex::ZERO; HALF_BINS]),
         })
     }
 
+    /// Ice Grammy's laptop: the 2048-point transforms of real signals done as
+    /// 1024-point complex ones (even samples as real parts, odd as
+    /// imaginary) plus a split pass: half the work, the same bins.
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        for i in 0..BLOCK_SIZE {
-            self.fft_buf[i] = Complex {
-                re: input[i],
-                im: 0.0,
+        let plan = fft_plan();
+        // W^k = e^{-2 pi i k / 2048}, k < 1024: the last stage's twiddles.
+        let fwd_w = &plan.fwd_twiddles[HALF_BINS - 1..HALF_BINS - 1 + HALF_BINS];
+        let inv_w = &plan.inv_twiddles[HALF_BINS - 1..HALF_BINS - 1 + HALF_BINS];
+        let z = &mut self.half[..];
+        // The block, zero padded to 2048: 1024 samples, 512 pairs.
+        for (n, c) in z[..BLOCK_SIZE / 2].iter_mut().enumerate() {
+            *c = Complex {
+                re: input[2 * n],
+                im: input[2 * n + 1],
             };
         }
-        self.fft_buf[BLOCK_SIZE..FFT_SIZE].fill(Complex::ZERO);
+        z[BLOCK_SIZE / 2..].fill(Complex::ZERO);
+        fft_n(z, &plan.bit_rev_half, false);
 
-        fft(&mut self.fft_buf, false);
-
+        // X[k] = E[k] + W^k O[k], E = (Z[k] + conj Z[-k]) / 2,
+        // O = (Z[k] - conj Z[-k]) / 2i, straight into the ring.
         let head_offset = self.ring_head * HALF_BINS;
-        self.ring[head_offset..head_offset + HALF_BINS]
-            .copy_from_slice(&self.fft_buf[..HALF_BINS]);
+        let spectrum = &mut self.ring[head_offset..head_offset + HALF_BINS];
+        for k in 0..HALF_BINS {
+            let a = z[k];
+            let b = z[(HALF_BINS - k) % HALF_BINS].conj();
+            let e = Complex {
+                re: 0.5 * (a.re + b.re),
+                im: 0.5 * (a.im + b.im),
+            };
+            let o = Complex {
+                re: 0.5 * (a.im - b.im),
+                im: -0.5 * (a.re - b.re),
+            };
+            let t = o.mul(fwd_w[k]);
+            spectrum[k] = Complex {
+                re: e.re + t.re,
+                im: e.im + t.im,
+            };
+        }
 
         self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
         for k in 0..self.num_partitions {
             let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
             let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
             let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
-            for b in 0..HALF_BINS {
-                x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
-            }
+            mac(&mut self.fft_buf[..HALF_BINS], x_part, ir_part);
         }
 
         self.ring_head = (self.ring_head + 1) % self.num_partitions;
 
-        self.fft_buf[HALF_BINS] = Complex::ZERO;
-        for b in 1..HALF_BINS {
-            self.fft_buf[FFT_SIZE - b] = self.fft_buf[b].conj();
+        // The inverse of the Hermitian spectrum these bins make (bin 1024
+        // zero; bin 0's imaginary part gives only imaginary output, which
+        // was never read): Z[k] = E'[k] + i O'[k], E' = Y[k] + conj Y[1024-k],
+        // O' = (Y[k] - conj Y[1024-k]) e^{2 pi i k / 2048}; its 1024-point
+        // inverse holds output 2n as real part and 2n + 1 as imaginary.
+        let y = &self.fft_buf[..HALF_BINS];
+        let z = &mut self.half[..];
+        for k in 0..HALF_BINS {
+            let a = if k == 0 { Complex { re: y[0].re, im: 0.0 } } else { y[k] };
+            let b = if k == 0 { Complex::ZERO } else { y[HALF_BINS - k].conj() };
+            let e = Complex {
+                re: a.re + b.re,
+                im: a.im + b.im,
+            };
+            let o = Complex {
+                re: a.re - b.re,
+                im: a.im - b.im,
+            }
+            .mul(inv_w[k]);
+            z[k] = Complex {
+                re: e.re - o.im,
+                im: e.im + o.re,
+            };
         }
-
-        fft(&mut self.fft_buf, true);
+        fft_n(z, &plan.bit_rev_half, true);
 
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
         for i in 0..BLOCK_SIZE {
             let gain = gain_start + gain_step * (i as f32);
-            output[i] = self.fft_buf[BLOCK_SIZE + i].re * IFFT_SCALE * gain;
+            let c = z[(BLOCK_SIZE + i) / 2];
+            let sample = if i % 2 == 0 { c.re } else { c.im };
+            output[i] = sample * IFFT_SCALE * gain;
         }
     }
 }
@@ -482,6 +595,95 @@ mod tests {
                 ir.as_ptr()
             },
         }
+    }
+
+    /// The half-size transforms give what the full 2048-point ones gave
+    /// (the convolution before Ice Grammy's laptop change, kept here as reference).
+    #[test]
+    fn half_size_matches_full_transform() {
+        let mut seed = 3u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0 - 0.5
+        };
+        let ir: Vec<f32> = (0..5 * FFT_SIZE).map(|_| rnd() * 0.1).collect();
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut conv = ConvolutionState::from_desc(&desc).unwrap();
+        let parts = conv.num_partitions;
+        let irp = conv.ir_partitions.clone();
+        let mut ring = vec![Complex::ZERO; parts * HALF_BINS];
+        let mut head = 0;
+        let mut buf = Box::new([Complex::ZERO; FFT_SIZE]);
+        let mut worst = 0f32;
+        for block in 0..9 {
+            let input: Vec<f32> = (0..BLOCK_SIZE).map(|_| rnd()).collect();
+            let gains = [0.5 + block as f32 * 0.1, 0.9];
+            let mut output = vec![0.0f32; BLOCK_SIZE];
+            conv.process(&input, &mut output, gains);
+            // Reference: the full-size algorithm.
+            for i in 0..FFT_SIZE {
+                buf[i] = Complex { re: if i < BLOCK_SIZE { input[i] } else { 0.0 }, im: 0.0 };
+            }
+            fft(&mut buf, false);
+            ring[head * HALF_BINS..(head + 1) * HALF_BINS].copy_from_slice(&buf[..HALF_BINS]);
+            buf[..HALF_BINS].fill(Complex::ZERO);
+            for k in 0..parts {
+                let slot = (head + parts - k) % parts;
+                for b in 0..HALF_BINS {
+                    ring[slot * HALF_BINS + b].mul_add_to(irp[k * HALF_BINS + b], &mut buf[b]);
+                }
+            }
+            head = (head + 1) % parts;
+            buf[HALF_BINS] = Complex::ZERO;
+            for b in 1..HALF_BINS {
+                buf[FFT_SIZE - b] = buf[b].conj();
+            }
+            fft(&mut buf, true);
+            let step = (gains[1] - gains[0]) / BLOCK_SIZE as f32;
+            for i in 0..BLOCK_SIZE {
+                let want = buf[BLOCK_SIZE + i].re * IFFT_SCALE * (gains[0] + step * i as f32);
+                worst = worst.max((output[i] - want).abs());
+            }
+        }
+        assert!(worst < 1e-4, "largest difference {worst}");
+    }
+
+    /// Ice Grammy's laptop: convolution speed and a checksum of its output, to
+    /// compare builds and changes
+    /// (`cargo test --release -p larp-hle bench_convolution -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_convolution() {
+        let mut seed = 7u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0 - 0.5
+        };
+        let ir: Vec<f32> = (0..48 * FFT_SIZE).map(|_| rnd() * 0.01).collect();
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut conv = ConvolutionState::from_desc(&desc).unwrap();
+        let input: Vec<f32> = (0..BLOCK_SIZE).map(|_| rnd()).collect();
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        let mut sum = 0.0f64;
+        for _ in 0..64 {
+            conv.process(&input, &mut output, [1.0, 1.0]);
+            sum += output.iter().map(|&x| f64::from(x).abs()).sum::<f64>();
+        }
+        let mut best = f64::MAX;
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            for _ in 0..200 {
+                conv.process(std::hint::black_box(&input), &mut output, [1.0, 1.0]);
+            }
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        println!("convolution (48 partitions): {:.2} us per block, checksum {sum:.4}", best * 1e6 / 200.0);
+        let mut buf = Box::new([Complex::ZERO; FFT_SIZE]);
+        let t = std::time::Instant::now();
+        for _ in 0..2000 {
+            fft(std::hint::black_box(&mut buf), false);
+        }
+        println!("fft 2048: {:.2} us", t.elapsed().as_secs_f64() * 1e6 / 2000.0);
     }
 
     #[test]
