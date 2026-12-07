@@ -1,10 +1,23 @@
-# larp mejorado — Ice Grammy
+# larp mejorado — mejoras de Ice Grammy
 
 Versión modificada del emulador [larp](https://github.com/gamingwithhomie/larp), optimizada para laptops gamer
 (probada en Ryzen 7 7435HS + RTX 4050 6 GB + 24 GB de RAM).
 
-Todo lo de abajo lo hicimos nosotros, y cada mejora se midió jugando en la ciudad (la zona más pesada) antes de dejarla.
-El README del larp original quedó en [README-original.md](README-original.md).
+> **Mejoras hechas por Ice Grammy** sobre el larp oficial. Cada una se midió jugando en la ciudad (la zona más pesada) antes de dejarla:
+>
+> | Mejora nuestra | Resultado medido |
+> |---|---|
+> | Caché en RAM de los datos del juego ya descomprimidos | 18,0 → 19,9 fps |
+> | Cachés de búsqueda del emulador prendidas (1.2.3) | 16,3 → 17,4 fps |
+> | Reverb del audio con FFT de mitad de tamaño y AVX2 | 51 → 19 µs por bloque |
+> | Driver de NVIDIA sin re-optimizar en segundo plano | frames de 55–63 ms vuelven a ~35 ms |
+> | Shaders lentos: se salta el objeto en vez de congelar | sin congelones de 1–3 s |
+> | La 1.2.3 con nuestros ajustes (incluye las mejoras del original), contra nuestra 1.2.2 | tirones de 12,5 a 8,0 por minuto |
+>
+> Además: registro de tirones con su causa, herramientas para medir cada partida y ajustes en español para laptops de 6 GB de VRAM.
+
+El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy's laptop"; el resto es del larp original
+(su README quedó en [README-original.md](README-original.md)).
 
 ## Versiones
 
@@ -13,7 +26,7 @@ El README del larp original quedó en [README-original.md](README-original.md).
 | `main` | larp **1.2.3** | La recomendada: la más rápida y con menos tirones. |
 | `v1.2.0` | larp **1.2.0** | La versión en la que más trabajamos; queda por si la 1.2.3 te da problemas. |
 
-## Qué mejoramos
+## Mejoras que hicimos nosotros (detalle)
 
 **Carga de datos del juego**
 - Caché en RAM de los datos del juego ya descomprimidos (`LARP_DSTORAGE_RAM_MB`): no se vuelven a leer ni descomprimir. Medido: **18,0 → 19,9 fps** (mediana).
