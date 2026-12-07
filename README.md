@@ -17,6 +17,16 @@ Emulador larp optimizado para laptops gamer
 
 El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy's laptop".
 
+## ⬇️ Descargar
+
+| Versión | Descarga directa |
+|---|---|
+| **1.2.3** (la recomendada) | [larp-mejorado-v1.2.3-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.3-IceGrammy-completo.zip) |
+| **1.2.0** | [larp-mejorado-v1.2.0-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.0-IceGrammy-completo.zip) |
+
+Los dos zips también están en la carpeta [`descargas/`](https://github.com/shodante/Larp-ByIceGrammy/tree/main/descargas).
+Si GitHub muestra la página del archivo en vez de bajarlo, aprieta el botón de descarga (↓) arriba a la derecha.
+
 ## Versiones
 
 | Rama | Base | Para quién |
@@ -63,9 +73,7 @@ El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy
 
 Todo viene en un solo zip: no hace falta descargar nada más. Es para tarjetas **NVIDIA** (usa DLSS).
 
-1. Descarga el zip de la carpeta [`descargas/`](descargas):
-   - en la rama `main`: `larp-mejorado-v1.2.3-IceGrammy-completo.zip` (la recomendada);
-   - en la rama `v1.2.0`: `larp-mejorado-v1.2.0-IceGrammy-completo.zip`.
+1. Descarga el zip de tu versión (links de arriba, en **Descargar**).
 2. Descomprímelo donde quieras (queda una carpeta `Larp`).
 3. Corre `configure.cmd`: te pide la carpeta del juego (la que tiene `game_scarlett_master.exe`).
 4. Juega con `series-s.cmd`, o con `jugar-liviano.cmd` si quieres medir.
