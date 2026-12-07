@@ -13651,6 +13651,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// Ice Grammy's laptop: the record of frames far longer than usual.
+    hitch: crate::hitch::Recorder,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -13668,6 +13670,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            hitch: crate::hitch::Recorder::new(),
             caption: None,
             plots: Plots::new(),
         }
@@ -13714,9 +13717,19 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        let interval = self.presented.replace(now).map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        if let Some(interval) = interval {
+            self.intervals.push(interval);
         }
+        self.hitch.frame(
+            interval,
+            crate::hitch::Extras {
+                heap_us: crate::draw::HEAP_BUFFER_MICROS.load(Ordering::Relaxed),
+                wait_us: SUBMISSION_US[1].load(Ordering::Relaxed),
+                prep_us: SUBMISSION_US[0].load(Ordering::Relaxed),
+                draws: crate::draw::drawn(),
+            },
+        );
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
