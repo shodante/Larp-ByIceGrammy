@@ -61,12 +61,17 @@ El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy
 
 ## Instalar
 
-1. Descarga el larp de la misma versión (1.2.3 o 1.2.0) desde
-   [sus releases](https://github.com/gamingwithhomie/larp/releases), descomprímelo y corre `configure.cmd` (te pide la carpeta del juego).
-2. Descarga nuestro zip de la carpeta [`descargas/`](descargas) (en `main` está el de la 1.2.3; en la rama `v1.2.0`, el de la 1.2.0)
-   y descomprímelo **encima** de esa carpeta, reemplazando archivos.
-   El zip trae: `Larp\bin\larp.exe` (nuestro emulador compilado), `bin\launch.ps1` (los ajustes), `options.ini`, los `.cmd` y la carpeta `herramientas`.
-3. Juega con `series-s.cmd`, o con `jugar-liviano.cmd` si quieres medir.
+Todo viene en un solo zip: no hace falta descargar nada más. Es para tarjetas **NVIDIA** (usa DLSS).
+
+1. Descarga el zip de la carpeta [`descargas/`](descargas):
+   - en la rama `main`: `larp-mejorado-v1.2.3-IceGrammy-completo.zip` (la recomendada);
+   - en la rama `v1.2.0`: `larp-mejorado-v1.2.0-IceGrammy-completo.zip`.
+2. Descomprímelo donde quieras (queda una carpeta `Larp`).
+3. Corre `configure.cmd`: te pide la carpeta del juego (la que tiene `game_scarlett_master.exe`).
+4. Juega con `series-s.cmd`, o con `jugar-liviano.cmd` si quieres medir.
+
+Trae nuestro emulador compilado (`bin\larp.exe`), los ajustes (`bin\launch.ps1`, `options.ini`), los `.cmd` y la carpeta `herramientas`.
+No incluye archivos del juego.
 
 ## Ajusta según tu PC
 
