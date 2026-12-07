@@ -9,12 +9,12 @@ Todo viene en un solo zip: no hace falta descargar nada más. Necesitas el juego
 
 | Versión | Descarga directa |
 |---|---|
-| **1.2.3** (la recomendada) | [larp-mejorado-v1.2.3-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.3-IceGrammy-completo.zip) |
-| **1.2.0** | [larp-mejorado-v1.2.0-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.0-IceGrammy-completo.zip) |
+| **1.2.3** (la recomendada) | [![Descargar 1.2.3](https://img.shields.io/badge/%E2%AC%87%20Descargar-1.2.3-2ea44f?style=for-the-badge)](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.3-IceGrammy-completo.zip)<br><sub>zip completo, 75 MB</sub> |
+| **1.2.0** | [![Descargar 1.2.0](https://img.shields.io/badge/%E2%AC%87%20Descargar-1.2.0-0969da?style=for-the-badge)](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.0-IceGrammy-completo.zip)<br><sub>zip completo, 75 MB</sub> |
 
 **La primera vez:**
 
-1. **Descarga** el zip de tu versión (links de arriba). Si GitHub abre la página del archivo, aprieta el botón de descarga (↓) arriba a la derecha.
+1. **Descarga** el zip de tu versión: aprieta el botón verde (1.2.3) o el azul (1.2.0) de arriba y se baja solo.
 2. **Extráelo** donde quieras (clic derecho → Extraer todo). Queda una carpeta `Larp`.
 3. Abre `Larp` y corre **`configure.cmd`**: te pide la carpeta del juego (la que tiene `game_scarlett_master.exe`).
    Es obligatorio: sin este paso, `series-s.cmd` se cierra con el aviso "run configure.cmd first".
