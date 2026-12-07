@@ -4020,6 +4020,11 @@ impl State {
         for (part, d) in HEAP_PASS_PARTS.iter().zip([t_found, t_looked - t_found, t_spans - t_looked, t_end - t_spans]) {
             part.fetch_add(d.as_micros() as u64, Ordering::Relaxed);
         }
+        for (part, d) in crate::hitch::HEAP_PARTS.iter().zip([t_found, t_looked - t_found, t_spans - t_looked, t_end - t_spans]) {
+            part.fetch_add(d.as_micros() as u64, Ordering::Relaxed);
+        }
+        crate::hitch::HEAP_PARTS[4].fetch_add(u64::from(all), Ordering::Relaxed);
+        crate::hitch::HEAP_PARTS[5].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
