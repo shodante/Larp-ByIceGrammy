@@ -2636,6 +2636,9 @@ fn parse_copy_memo(raw: Option<&str>) -> bool {
 /// Whether opt-in per-list thread-local buffer copy memoization (`find_in_list`)
 /// is enabled (`LARP_COPY_MEMO`, default off / `0`; `1`/`on`/`true`/`yes` enables).
 pub(crate) fn copy_memo() -> bool {
+    if let Some(on) = crate::heappool::caches_ab() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_copy_memo(std::env::var("LARP_COPY_MEMO").ok().as_deref());
