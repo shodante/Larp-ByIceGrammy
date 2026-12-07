@@ -1,9 +1,9 @@
 # larp mejorado — mejoras de Ice Grammy
 
-Versión modificada del emulador [larp](https://github.com/gamingwithhomie/larp), optimizada para laptops gamer
-(probada en Ryzen 7 7435HS + RTX 4050 6 GB + 24 GB de RAM).
+Emulador larp optimizado para laptops gamer
+(probado en Ryzen 7 7435HS + RTX 4050 6 GB + 24 GB de RAM).
 
-> **Mejoras hechas por Ice Grammy** sobre el larp oficial. Cada una se midió jugando en la ciudad (la zona más pesada) antes de dejarla:
+> **Mejoras hechas por Ice Grammy.** Cada una se midió jugando en la ciudad (la zona más pesada) antes de dejarla:
 >
 > | Mejora nuestra | Resultado medido |
 > |---|---|
@@ -12,12 +12,10 @@ Versión modificada del emulador [larp](https://github.com/gamingwithhomie/larp)
 > | Reverb del audio con FFT de mitad de tamaño y AVX2 | 51 → 19 µs por bloque |
 > | Driver de NVIDIA sin re-optimizar en segundo plano | frames de 55–63 ms vuelven a ~35 ms |
 > | Shaders lentos: se salta el objeto en vez de congelar | sin congelones de 1–3 s |
-> | La 1.2.3 con nuestros ajustes (incluye las mejoras del original), contra nuestra 1.2.2 | tirones de 12,5 a 8,0 por minuto |
 >
 > Además: registro de tirones con su causa, herramientas para medir cada partida y ajustes en español para laptops de 6 GB de VRAM.
 
-El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy's laptop"; el resto es del larp original
-(su README quedó en [README-original.md](README-original.md)).
+El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy's laptop".
 
 ## Versiones
 
@@ -49,9 +47,8 @@ El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy
 - Texturas guardadas: se bota solo lo justo para hacer espacio (`LARP_KEPT_TRIM=reserve`).
 
 **Solo en la 1.2.3**
-- Cachés de búsqueda del emulador prendidas (`LARP_COPY_MEMO`, `LARP_TEXTURE_AT_CACHE`; en el original vienen apagadas). Medido en la misma partida, alternando cada 30 s: **16,3 → 17,4 fps**.
+- Cachés de búsqueda del emulador prendidas (`LARP_COPY_MEMO`, `LARP_TEXTURE_AT_CACHE`, que venían apagadas). Medido en la misma partida, alternando cada 30 s: **16,3 → 17,4 fps**.
 - 6 hilos ayudantes en la pasada de memoria y `stream_budget = 3000`.
-- Resultado en la ciudad (mejoras del larp 1.2.3 más nuestros ajustes, comparado con nuestra 1.2.2): **tirones de 12,5 a 8,0 por minuto**.
 
 **Comodidad**
 - Menús en español, ventana sin bordes, mouse y teclado sin esperar un control, cámara con mouse directa 1:1.
@@ -64,10 +61,10 @@ El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy
 
 ## Instalar
 
-1. Descarga el larp **oficial** de la misma versión (1.2.3 o 1.2.0) desde
+1. Descarga el larp de la misma versión (1.2.3 o 1.2.0) desde
    [sus releases](https://github.com/gamingwithhomie/larp/releases), descomprímelo y corre `configure.cmd` (te pide la carpeta del juego).
 2. Descarga nuestro zip de la carpeta [`descargas/`](descargas) (en `main` está el de la 1.2.3; en la rama `v1.2.0`, el de la 1.2.0)
-   y descomprímelo **encima** de la carpeta del larp oficial, reemplazando archivos.
+   y descomprímelo **encima** de esa carpeta, reemplazando archivos.
    El zip trae: `Larp\bin\larp.exe` (nuestro emulador compilado), `bin\launch.ps1` (los ajustes), `options.ini`, los `.cmd` y la carpeta `herramientas`.
 3. Juega con `series-s.cmd`, o con `jugar-liviano.cmd` si quieres medir.
 
