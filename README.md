@@ -3,6 +3,26 @@
 Emulador larp optimizado para laptops gamer
 (probado en Ryzen 7 7435HS + RTX 4050 6 GB + 24 GB de RAM).
 
+## ⬇️ Descargar e instalar
+
+Todo viene en un solo zip: no hace falta descargar nada más. Necesitas el juego y una tarjeta **NVIDIA**.
+
+| Versión | Descarga directa |
+|---|---|
+| **1.2.3** (la recomendada) | [larp-mejorado-v1.2.3-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.3-IceGrammy-completo.zip) |
+| **1.2.0** | [larp-mejorado-v1.2.0-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.0-IceGrammy-completo.zip) |
+
+1. **Descarga** el zip de tu versión (links de arriba). Si GitHub abre la página del archivo, aprieta el botón de descarga (↓) arriba a la derecha.
+2. **Descomprímelo** donde quieras (clic derecho → Extraer todo). Queda una carpeta `Larp`.
+3. Abre `Larp` y corre **`configure.cmd`**: te pide la carpeta del juego (la que tiene `game_scarlett_master.exe`).
+4. **Opcional, recomendado:** corre `precompilar-shaders.cmd` una vez y espera a que se cierre solo. Así no hay tirones de shaders al empezar.
+5. **Juega** con **`series-s.cmd`**.
+
+¿Ya tenías otro larp? Descomprime el nuestro en una carpeta nueva. Para seguir con tus partidas guardadas, copia la carpeta `data` de tu larp viejo dentro de la carpeta `Larp` nueva.
+
+Los otros `.cmd` son para medir (necesitan [Python 3](https://www.python.org/downloads/)): `jugar-liviano.cmd` juega y graba el monitor, y `analizar.cmd` hace el informe después.
+Más abajo, en **Herramientas de medición**, está el detalle.
+
 > **Mejoras hechas por Ice Grammy.** Cada una se midió jugando en la ciudad (la zona más pesada) antes de dejarla:
 >
 > | Mejora nuestra | Resultado medido |
@@ -16,16 +36,6 @@ Emulador larp optimizado para laptops gamer
 > Además: registro de tirones con su causa, herramientas para medir cada partida y ajustes en español para laptops de 6 GB de VRAM.
 
 El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy's laptop".
-
-## ⬇️ Descargar
-
-| Versión | Descarga directa |
-|---|---|
-| **1.2.3** (la recomendada) | [larp-mejorado-v1.2.3-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.3-IceGrammy-completo.zip) |
-| **1.2.0** | [larp-mejorado-v1.2.0-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.0-IceGrammy-completo.zip) |
-
-Los dos zips también están en la carpeta [`descargas/`](https://github.com/shodante/Larp-ByIceGrammy/tree/main/descargas).
-Si GitHub muestra la página del archivo en vez de bajarlo, aprieta el botón de descarga (↓) arriba a la derecha.
 
 ## Versiones
 
@@ -68,18 +78,6 @@ Si GitHub muestra la página del archivo en vez de bajarlo, aprieta el botón de
 - Registro de tirones: cada frame mucho más largo de lo normal queda anotado con su causa (líneas `hitch:` en el log).
 - `LARP_FRAME_CHAIN` (1.2.3): cada 5 s dice en qué se va el frame del juego. Casi no gasta.
 - Pruebas A/B dentro de una misma partida (`LARP_HEAP_PASS_AB`; en la 1.2.3 también `LARP_CACHES_AB`).
-
-## Instalar
-
-Todo viene en un solo zip: no hace falta descargar nada más. Es para tarjetas **NVIDIA** (usa DLSS).
-
-1. Descarga el zip de tu versión (links de arriba, en **Descargar**).
-2. Descomprímelo donde quieras (queda una carpeta `Larp`).
-3. Corre `configure.cmd`: te pide la carpeta del juego (la que tiene `game_scarlett_master.exe`).
-4. Juega con `series-s.cmd`, o con `jugar-liviano.cmd` si quieres medir.
-
-Trae nuestro emulador compilado (`bin\larp.exe`), los ajustes (`bin\launch.ps1`, `options.ini`), los `.cmd` y la carpeta `herramientas`.
-No incluye archivos del juego.
 
 ## Ajusta según tu PC
 
