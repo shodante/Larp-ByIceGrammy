@@ -3711,7 +3711,11 @@ impl State {
         // records are kept here in order.
         #[cfg(not(feature = "diagnostics"))]
         let looked: Option<Vec<Option<Picked>>> =
-            if slots.len() >= 64 { crate::heappool::map(&slots, look_slot, std::ptr::from_ref(heap) as usize) } else { None };
+            if slots.len() >= 64 && crate::heappool::on_now() {
+                crate::heappool::map(&slots, look_slot, std::ptr::from_ref(heap) as usize)
+            } else {
+                None
+            };
         #[cfg(feature = "diagnostics")]
         let looked: Option<Vec<Option<Picked>>> = None;
         if let Some(looked) = looked {
