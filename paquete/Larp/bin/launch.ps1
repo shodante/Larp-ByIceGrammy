@@ -7,7 +7,7 @@
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch).
 # Cambio (Ice Grammy): la intro se reproduce siempre; para saltarla, series-s.cmd -SkipIntro.
-param([switch]$Intro, [switch]$SkipIntro, [switch]$SeriesS, [switch]$Precompile, [switch]$Tracy)
+param([switch]$Intro, [switch]$SkipIntro, [switch]$SeriesS, [switch]$Precompile)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -48,9 +48,6 @@ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'keys'   # iconos de teclado en el juego (era 'auto')
 $env:LARP_TRAINER = '1'
-# Diagnostico de congelones: tras 3 s sin frame, escribe que espera cada hilo (play.log y data\stalls.log);
-# a los 9 s, la pila de todos los hilos (una vez por partida). Para quitarlo, pon un # al inicio.
-$env:LARP_STALL_S = '3'
 
 # --- Ajustes para laptop RTX 4050 6 GB (Ice Grammy) ---
 # Menus en espanol.
@@ -116,8 +113,6 @@ $env:LARP_HEAP_PASS_THREADS = '6'
 # Para apagarlas, pon un # al inicio de las dos lineas.
 $env:LARP_COPY_MEMO = '1'
 $env:LARP_TEXTURE_AT_CACHE = '1'
-# Medicion (Ice Grammy): cada 5 s el log dice en que se va el frame del juego (sus esperas, sus Sleep, sus llamadas). Casi no pesa.
-$env:LARP_FRAME_CHAIN = '1'
 # --- fin ajustes laptop ---
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'
@@ -135,10 +130,7 @@ if ($SkipIntro) { $args_ += '-skipToIIS' }
 Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
 Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget'])"
 Write-Host "log:  $log"
-# medir-cpu.cmd (-Tracy): el larp con medicion Tracy (larp-tracy.exe); no mide nada hasta que corres capturar.cmd.
-$exe = if ($Tracy) { Join-Path $bin 'larp-tracy.exe' } else { Join-Path $bin 'larp.exe' }
-# Tracy: guarda las direcciones de las muestras sin traducirlas (rapido); capturar.cmd las traduce despues con el .pdb.
-if ($Tracy) { $env:TRACY_SYMBOL_OFFLINE_RESOLVE='1'; $env:TRACY_NO_DBGHELP_INIT_LOAD='1' }
+$exe = Join-Path $bin 'larp.exe'
 $p = Start-Process -FilePath $exe -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 $null = $p.Handle

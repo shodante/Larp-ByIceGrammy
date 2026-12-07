@@ -20,9 +20,6 @@ Todo viene en un solo zip: no hace falta descargar nada más. Necesitas el juego
 
 ¿Ya tenías otro larp? Descomprime el nuestro en una carpeta nueva. Para seguir con tus partidas guardadas, copia la carpeta `data` de tu larp viejo dentro de la carpeta `Larp` nueva.
 
-Los otros `.cmd` son para medir (necesitan [Python 3](https://www.python.org/downloads/)): `jugar-liviano.cmd` juega y graba el monitor, y `analizar.cmd` hace el informe después.
-Más abajo, en **Herramientas de medición**, está el detalle.
-
 > **Mejoras hechas por Ice Grammy.** Cada una se midió jugando en la ciudad (la zona más pesada) antes de dejarla:
 >
 > | Mejora nuestra | Resultado medido |
@@ -33,7 +30,7 @@ Más abajo, en **Herramientas de medición**, está el detalle.
 > | Driver de NVIDIA sin re-optimizar en segundo plano | frames de 55–63 ms vuelven a ~35 ms |
 > | Shaders lentos: se salta el objeto en vez de congelar | sin congelones de 1–3 s |
 >
-> Además: registro de tirones con su causa, herramientas para medir cada partida y ajustes en español para laptops de 6 GB de VRAM.
+> Además: ajustes en español para laptops de 6 GB de VRAM.
 
 El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy's laptop".
 
@@ -74,11 +71,6 @@ El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy
 - Menús en español, ventana sin bordes, mouse y teclado sin esperar un control, cámara con mouse directa 1:1.
 - El límite de fps (30/40/60) se elige en el menú del juego (F10 → Imagen) en vez de quedar fijo.
 
-**Mediciones (para ver qué falla en tu PC)**
-- Registro de tirones: cada frame mucho más largo de lo normal queda anotado con su causa (líneas `hitch:` en el log).
-- `LARP_FRAME_CHAIN` (1.2.3): cada 5 s dice en qué se va el frame del juego. Casi no gasta.
-- Pruebas A/B dentro de una misma partida (`LARP_HEAP_PASS_AB`; en la 1.2.3 también `LARP_CACHES_AB`).
-
 ## Ajusta según tu PC
 
 Todo está en `Larp\bin\launch.ps1`, con un comentario en español en cada línea. Para desactivar un ajuste, pon `#` al inicio de su línea.
@@ -89,14 +81,6 @@ Todo está en `Larp\bin\launch.ps1`, con un comentario en español en cada líne
 | 8 GB de VRAM o más | `stream_budget = default` en `options.ini`. |
 | CPU de 6 núcleos | `LARP_HEAP_PASS_THREADS` a `3`. |
 | Quieres ray tracing | Pon `#` en la línea de `LARP_RT_OFF`. |
-
-## Herramientas de medición
-
-Necesitan [Python 3](https://www.python.org/downloads/) (marca "Add to PATH" al instalarlo). El monitor necesita una tarjeta NVIDIA.
-
-- `jugar-liviano.cmd`: juega y graba cada 5 s CPU, RAM libre, GPU, temperatura y VRAM en `logs\monitor.csv`.
-- `analizar.cmd`: al cerrar el juego, arma el informe de la partida en `logs\informe.txt`: fps en las zonas pesadas, tirones con su causa y los 12 peores, VRAM, RAM y temperaturas.
-- `jugar-y-medir.cmd`: además mide en qué funciones gasta CPU el emulador. Es pesado y puede meter tirones; úsalo solo para pruebas.
 
 ## Compilar
 
