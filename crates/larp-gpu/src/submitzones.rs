@@ -87,6 +87,70 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// Ice Grammy's laptop: the stage this thread is in, for the sums
+    /// ([`timing`]): its index and since when it runs.
+    static STAGE_T: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Ice Grammy's laptop: the places, waits and host calls as sums of microseconds
+/// with `LARP_FRAME_CHAIN=1` (no profiler needed), reported every 5 s beside
+/// the frame chain ([`report`]). A place's sum is its time outside the
+/// places entered inside it; a stage's, from its [`to`] to the next one, the
+/// end of its place, or a place entered inside it (it goes on after); a
+/// wait's or host call's, all of it (it is inside a stage or place too).
+const PLACES: usize = 26;
+const KINDS: usize = 3;
+/// The whole of `Host::submit`, after the places and the kinds.
+const SUBMISSION: usize = PLACES + KINDS;
+const _: () = assert!(Place::FrameWait as usize == PLACES - 1 && Kind::Host as usize == KINDS - 1);
+static SUMS: [[std::sync::atomic::AtomicU64; 2]; SUBMISSION + 1] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; SUBMISSION + 1];
+const NAMES: [&str; SUBMISSION + 1] = [
+    "the submission lock", "plan_card_order", "late_blocked", "sweep", "make_waiting", "the write-watch asking",
+    "steps (copies, refreshes, fills)", "preludes", "flushes", "snapshots", "pieces_send", "texture_send",
+    "small_send", "card_before", "execute and signal", "after the send", "waited-for submission",
+    "the title's ExecuteCommandLists (outside the rest)", "execute_late: join the line",
+    "execute_late: the wait under 256 lists", "land: lists reset", "release_held", "the title's present (outside the rest)",
+    "the title's queue Signal", "the title's queue Wait", "frame event wait",
+    "wait: landings or the card", "wait: the submission lock", "host calls (D3D12)", "whole submissions",
+];
+
+#[inline]
+fn timing() -> bool {
+    crate::framewaits::chain()
+}
+
+fn add(index: usize, since: std::time::Instant) {
+    let us = since.elapsed().as_micros() as u64;
+    SUMS[index][0].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    SUMS[index][1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ends the stage this thread is in, for the sums; what it was.
+fn stage_end() -> Option<usize> {
+    let (index, since) = STAGE_T.take()?;
+    add(index, since);
+    Some(index)
+}
+
+/// Every 5 s with `LARP_FRAME_CHAIN=1`: the sums as ms a frame, heaviest first.
+pub(crate) fn report(frames: f64) {
+    if !timing() {
+        return;
+    }
+    let mut all: Vec<(f64, f64, &str)> = SUMS
+        .iter()
+        .zip(NAMES)
+        .map(|(s, name)| {
+            let us = s[0].swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+            let n = s[1].swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+            (us / 1e3 / frames, n / frames, name)
+        })
+        .filter(|a| a.0 >= 0.01)
+        .collect();
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let parts: Vec<String> = all.iter().map(|(ms, n, name)| format!("{name} {ms:.2} ({n:.1})")).collect();
+    tracing::info!("submission parts (LARP_FRAME_CHAIN), ms a frame (times a frame): {}", parts.join("; "));
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +193,50 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// Ice Grammy's laptop, for the sums: this place's index and since when it
+    /// runs (outside places inside it), and the stage it interrupted.
+    t: Option<(usize, std::time::Instant)>,
+    outer_t: Option<usize>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let (t, outer_t) = if timing() { (Some((place as usize, std::time::Instant::now())), stage_end()) } else { (None, None) };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, t, outer_t };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, t, outer_t }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let (t, outer_t) = if timing() {
+        let outer = stage_end();
+        let now = std::time::Instant::now();
+        STAGE_T.set(Some((Place::Lock as usize, now)));
+        (Some((SUBMISSION, now)), outer)
+    } else {
+        (None, None)
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, t, outer_t };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, t, outer_t }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if let Some((index, since)) = self.t.take() {
+            stage_end();
+            add(index, since);
+            if let Some(outer) = self.outer_t.take() {
+                STAGE_T.set(Some((outer, std::time::Instant::now())));
+            }
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +251,10 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if timing() {
+        stage_end();
+        STAGE_T.set(Some((place as usize, std::time::Instant::now())));
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -176,16 +264,34 @@ pub(crate) fn to(place: Place) {
 }
 
 /// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
+pub(crate) fn within(kind: Kind) -> Within {
     use larp_tracy::location as at;
+    let t = timing().then(|| (PLACES + kind as usize, std::time::Instant::now()));
     if !larp_tracy::connected() {
-        return Zone::off();
+        return Within { _zone: Zone::off(), t };
     }
-    Zone::at(match kind {
-        Kind::Landings => at!("wait: landings or the card"),
-        Kind::Lock => at!("wait: the submission lock"),
-        Kind::Host => at!("host call"),
-    })
+    Within {
+        _zone: Zone::at(match kind {
+            Kind::Landings => at!("wait: landings or the card"),
+            Kind::Lock => at!("wait: the submission lock"),
+            Kind::Host => at!("host call"),
+        }),
+        t,
+    }
+}
+
+/// A wait or host call's zone, and with the sums on since when it runs.
+pub(crate) struct Within {
+    _zone: Zone,
+    t: Option<(usize, std::time::Instant)>,
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        if let Some((index, since)) = self.t.take() {
+            add(index, since);
+        }
+    }
 }
 
 /// `f`, a host call of the layer's own ([`Kind::Host`]).

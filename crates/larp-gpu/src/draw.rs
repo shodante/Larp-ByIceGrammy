@@ -1835,8 +1835,14 @@ fn look_slot(&index: &u32, heap: usize) -> Option<Picked> {
     let heap = unsafe { &*(heap as *const crate::descriptor::Heap) };
     let host = heap.host()?;
     let handle = heap.handle(index)?;
-    let view = host.mirror(index, handle, true)?;
-    crate::descriptor::host::buffer_copy_watched(&view).map(|(found, watch)| {
+    let t = std::time::Instant::now();
+    let view = host.mirror(index, handle, true);
+    let t2 = std::time::Instant::now();
+    crate::hitch::HEAP_PARTS[6].fetch_add((t2 - t).as_micros() as u64, Ordering::Relaxed);
+    let view = view?;
+    let found = crate::descriptor::host::buffer_copy_watched(&view);
+    crate::hitch::HEAP_PARTS[7].fetch_add(t2.elapsed().as_micros() as u64, Ordering::Relaxed);
+    found.map(|(found, watch)| {
         let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
         Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
     })
@@ -3900,7 +3906,10 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            let t_slot = std::time::Instant::now();
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            crate::hitch::HEAP_PARTS[6].fetch_add(t_slot.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let t_copy = std::time::Instant::now();
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -3933,6 +3942,7 @@ impl State {
                 }
                 _ => None,
             };
+            crate::hitch::HEAP_PARTS[7].fetch_add(t_copy.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = &_before

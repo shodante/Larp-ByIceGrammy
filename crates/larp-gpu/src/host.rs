@@ -14017,6 +14017,7 @@ impl Meter {
             );
             if !crate::cardzones::times() && crate::framewaits::chain() {
                 crate::framewaits::report(line_frames.max(1.0));
+                crate::submitzones::report(line_frames.max(1.0));
             }
             tracing::info!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
