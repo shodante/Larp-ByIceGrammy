@@ -527,7 +527,9 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
+        let busy_from = std::time::Instant::now();
         let result = execute(&job.request, job.into.as_ref());
+        larp_gpu::hitch::STREAM_BUSY_US.fetch_add(busy_from.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written

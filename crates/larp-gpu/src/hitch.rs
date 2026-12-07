@@ -3,10 +3,14 @@
 //! its cause: the processor busy (heap pass, drawing), the processor idle
 //! (waiting: the card, the disk, a lock), memory faults, or disk reads.
 //!
-//! One line a hitch, at info level, "hitch: ...", at most 15 in 10 seconds
+//! One line a hitch, at info level, "hitch: ...", at most 40 in 10 seconds
 //! (the rest are counted). `LARP_HITCH_LOG=0` turns it off.
 
 use std::time::{Duration, Instant};
+
+/// Microseconds the title's file-reading workers have spent on requests
+/// (read, inflate, decode), added by `larp-hle`'s dstorage.
+pub static STREAM_BUSY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Counters the meter keeps (cumulative or reset every second: a counter
 /// found lower than before is taken as reset).
@@ -18,12 +22,17 @@ pub(crate) struct Extras {
     pub draws: u64,
 }
 
+fn stream_us() -> u64 {
+    STREAM_BUSY_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Default)]
 struct Snap {
     cpu_us: u64,
     kernel_us: u64,
     faults: u32,
     read_bytes: u64,
+    stream_us: u64,
     extras: Extras,
 }
 
@@ -52,6 +61,7 @@ impl Snap {
             kernel_us: micros(kernel),
             faults: memory.PageFaultCount,
             read_bytes: io.ReadTransferCount,
+            stream_us: stream_us(),
             extras,
         }
     }
@@ -114,7 +124,7 @@ impl Recorder {
             }
             (self.window, self.said, self.held_back) = (Instant::now(), 0, 0);
         }
-        if self.said >= 15 {
+        if self.said >= 40 {
             self.held_back += 1;
             return;
         }
@@ -124,12 +134,13 @@ impl Recorder {
         let cpu = ms(gained(now.cpu_us, before.cpu_us));
         tracing::info!(
             "hitch: frame took {wall:.0} ms (usual {:.0}); the process used {cpu:.0} ms of processor ({:.1} cores; {:.0} ms of it in the system), \
-             {} page faults, {:.1} MB read from disk; submitting thread: preparing {:.0} ms, waiting for the card {:.0} ms; heap pass {:.0} ms; {} draws",
+             {} page faults, {:.1} MB read from disk, file workers busy {:.0} ms; submitting thread: preparing {:.0} ms, waiting for the card {:.0} ms; heap pass {:.0} ms; {} draws",
             f64::from(usual) / 1e3,
             cpu / wall,
             ms(gained(now.kernel_us, before.kernel_us)),
             now.faults.wrapping_sub(before.faults),
             gained(now.read_bytes, before.read_bytes) as f64 / 1e6,
+            ms(gained(now.stream_us, before.stream_us)),
             ms(gained(now.extras.prep_us, before.extras.prep_us)),
             ms(gained(now.extras.wait_us, before.extras.wait_us)),
             ms(gained(now.extras.heap_us, before.extras.heap_us)),
