@@ -67,6 +67,10 @@ pub(super) fn key(request: &Request, file: Option<&FileId>) -> Option<Key> {
 
 /// The decoded bytes of `key`, if kept.
 pub(super) fn get(key: &Key) -> Option<Arc<[u8]>> {
+    // Ice Grammy: `LARP_AB=ram`: while off, no hits (the cache keeps filling).
+    if larp_core::ab::on("ram") == Some(false) {
+        return None;
+    }
     let found = {
         let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let cache = guard.as_mut()?;

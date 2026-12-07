@@ -33,8 +33,8 @@ if (Test-Path $ini) {
 if ($opt['frame_rate'] -notin 'menu', '30', '40', '60') {
     throw "${ini}: frame_rate is 30, 40 or 60, not $($opt['frame_rate'])"
 }
-if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
-    throw "${ini}: stream_budget is default or a number of MB (as 2000), not $($opt['stream_budget'])"
+if ($opt['stream_budget'] -notmatch '^(default|auto|[1-9][0-9]{0,6})$') {
+    throw "${ini}: stream_budget is default, auto or a number of MB (as 2000), not $($opt['stream_budget'])"
 }
 
 # Only these switches: none taken over from the shell this is started in.
@@ -49,7 +49,7 @@ $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'keys'   # iconos de teclado en el juego (era 'auto')
 $env:LARP_TRAINER = '1'
 
-# --- Ajustes para laptop RTX 4050 6 GB (Ice Grammy) ---
+# --- Ajustes de Ice Grammy (probados en laptop Ryzen 7 + RTX 4050 6 GB; los 'auto' se adaptan a tu PC) ---
 # Menus en espanol.
 $env:LARP_LANGUAGE = 'es'
 # Ventana sin bordes a pantalla completa.
@@ -76,20 +76,21 @@ $env:LARP_RT_OFF = '1'
 # El driver de NVIDIA re-optimiza shaders en segundo plano y ocupa 6-10 nucleos (frames de 35 a 55-63 ms).
 # Esto lo apaga. Para volver a como era, pon un # al inicio.
 $env:LARP_DRIVER_BACKGROUND = 'off'
-# Sin Modo de desarrollador Windows no deja apagarlo: entonces se encierra en los ultimos 4 hilos de CPU
-# (de 16), y el juego se queda con los otros 12. Para quitarlo, pon un # al inicio.
-$env:LARP_DRIVER_BACKGROUND_CPUS = '2'
+# Sin Modo de desarrollador Windows no deja apagarlo: entonces se encierra en los ultimos hilos de la CPU
+# y el juego se queda con el resto (auto: solo con 6 nucleos o mas). Para quitarlo, pon un # al inicio.
+$env:LARP_DRIVER_BACKGROUND_CPUS = 'auto'   # auto: lo elige bin\auto.ps1 segun este PC
 # Bloques de texturas de 16 MB en vez de 64: se vacian y devuelven VRAM mas seguido (habia 1 GB libre sin usar).
 # Para volver a 64, pon un # al inicio.
 $env:LARP_TEX_HEAP_MB = '16'
 # Texturas guardadas: botar solo lo justo para dejar espacio, el resto se reutiliza (menos lectura de disco y CPU). Para volver al original, pon un # al inicio.
 $env:LARP_KEPT_TRIM = 'reserve'
 # Nucleos: el hilo principal del juego y el que manda trabajo a la GPU tienen un nucleo fisico cada uno para ellos solos. 0 = apagado.
-$env:LARP_MAIN_CORES = '2'
+$env:LARP_MAIN_CORES = 'auto'   # auto: lo elige bin\auto.ps1 segun este PC
 # Shaders de la lista: se pausan mientras el juego va a menos de ~28 fps (CPU al maximo); siguen en menus o cuando va holgado. 0 = apagado.
 $env:LARP_PREWARM_IDLE_MS = '36'
-# Carga de datos del juego: guarda en RAM lo ya descomprimido (3 GB, para 24 GB de RAM; con 16 GB usa 1536). 0 = apagado.
-$env:LARP_DSTORAGE_RAM_MB = '3072'
+# Carga de datos del juego: guarda en RAM lo ya descomprimido (medido: +1,2 fps en la ciudad). 0 = apagado.
+# auto: 2 GB con 24 GB de RAM, 3 GB con 32 GB o mas, 1 GB con 16 GB, apagado con menos.
+$env:LARP_DSTORAGE_RAM_MB = 'auto'
 # Los hilos que cargan datos ceden la CPU a los del juego cuando todo esta ocupado. Para quitarlo, pon un # al inicio.
 $env:LARP_DSTORAGE_PRIORITY = 'below'
 # Shaders al iniciar (cambio en make.rs). background: entras sin esperar y los que faltan se preparan
@@ -105,14 +106,21 @@ if ($Precompile) {
     Remove-Item env:LARP_DRIVER_BACKGROUND_CPUS -ErrorAction SilentlyContinue
     Remove-Item env:LARP_MAIN_CORES -ErrorAction SilentlyContinue
 }
-# Pasada de memoria por frame (en la ciudad tomaba 15-30 ms en un solo hilo): la reparten 3 hilos ayudantes mas.
-# 0 = como antes (un solo hilo).
-# 6 ayudantes (eran 3): en la 1.2.3 los tirones de la pasada son crear vistas y copias nuevas (6,6 s de trabajo en un tiron de 1,7 s con 4 hilos); mas hilos lo reparten.
-$env:LARP_HEAP_PASS_THREADS = '6'
+# Pasada de memoria por frame (en la ciudad tomaba 15-30 ms en un solo hilo): la reparten hilos ayudantes.
+# auto: los nucleos de tu CPU menos 2, hasta 6. 0 = como antes (un solo hilo).
+$env:LARP_HEAP_PASS_THREADS = 'auto'
 # Caches de busqueda del emulador (vienen apagadas). Medido en la prueba A/B de la 1.2.2, ciudad: 17,4 fps prendidas contra 16,3 apagadas.
 # Para apagarlas, pon un # al inicio de las dos lineas.
 $env:LARP_COPY_MEMO = '1'
 $env:LARP_TEXTURE_AT_CACHE = '1'
+# Candados de las vistas: con 6 ayudantes se esperaban entre ellos. Medido con esto: la espera bajo de 35 s a 3 s
+# y los tirones de 8,7 a 4,4 por minuto.
+# 1 = 1024 candados repartidos en vez de 64. Para volver, pon un # al inicio.
+$env:LARP_DESCRIPTOR_STRIPES = '1'
+# Ajuste automatico (bin\auto.ps1): los ajustes que dicen 'auto' se eligen segun la RAM, la VRAM
+# y los nucleos de este PC. Un numero escrito a mano no se toca.
+. (Join-Path $bin 'auto.ps1')
+$opt['stream_budget'] = Set-LarpAuto $opt['stream_budget']
 # --- fin ajustes laptop ---
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'

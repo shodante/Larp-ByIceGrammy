@@ -13,7 +13,69 @@
 #![cfg_attr(feature = "diagnostics", allow(dead_code))]
 
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
+
+thread_local! {
+    /// This thread is looking at its share with the skip on.
+    static NO_WAIT: Cell<bool> = const { Cell::new(false) };
+    /// The last look found a slot's lock held and left it.
+    static LEFT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `LARP_LOCK_SKIP=1` (or `LARP_AB=skip`): a look that finds its slot's lock
+/// held by another thread goes on with the rest of its share and comes back
+/// to it at the end, instead of waiting (the hitch line's lock waits).
+pub(crate) fn skip_on() -> bool {
+    if let Some(on) = larp_core::ab::on("skip") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LOCK_SKIP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// For `descriptor::host`'s making of a slot: whether it may leave the slot
+/// if its lock is held. Taken once: only the first making of a look may.
+pub(crate) fn take_no_wait() -> bool {
+    NO_WAIT.with(|n| n.replace(false))
+}
+
+/// For `descriptor::host`: the look left its slot; done again at the end.
+pub(crate) fn mark_left() {
+    LEFT.with(|l| l.set(true));
+}
+
+/// One share: with the skip on, the looks whose lock was held are done
+/// again at the end, waiting then.
+fn share<T, R>(part: &[T], look: fn(&T, usize) -> R, ctx: usize) -> Vec<R> {
+    if !skip_on() {
+        return part.iter().map(|t| look(t, ctx)).collect();
+    }
+    skipping(part, look, ctx)
+}
+
+fn skipping<T, R>(part: &[T], look: fn(&T, usize) -> R, ctx: usize) -> Vec<R> {
+    let mut out: Vec<Option<R>> = Vec::with_capacity(part.len());
+    let mut later = Vec::new();
+    for (i, t) in part.iter().enumerate() {
+        LEFT.with(|l| l.set(false));
+        NO_WAIT.with(|n| n.set(true));
+        let r = look(t, ctx);
+        NO_WAIT.with(|n| n.set(false));
+        if LEFT.with(Cell::get) {
+            later.push(i);
+            out.push(None);
+        } else {
+            out.push(Some(r));
+        }
+    }
+    LEFT.with(|l| l.set(false));
+    crate::hitch::HEAP_PARTS[10].fetch_add(later.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    for i in later {
+        out[i] = Some(look(&part[i], ctx));
+    }
+    out.into_iter().map(|r| r.expect("every look done")).collect()
+}
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -24,6 +86,10 @@ struct Pool {
 /// `LARP_HEAP_PASS_AB=1`: helpers on for 30 s, off for 30 s, in turn, to
 /// compare both in one run (the log's heap pass line says which).
 pub(crate) fn on_now() -> bool {
+    if let Some(on) = larp_core::ab::on("helpers") {
+        MODE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+        return on;
+    }
     static AB: OnceLock<bool> = OnceLock::new();
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     if !*AB.get_or_init(|| std::env::var("LARP_HEAP_PASS_AB").is_ok_and(|v| v.trim() == "1")) {
@@ -40,6 +106,10 @@ pub(crate) fn on_now() -> bool {
 /// without it: each cache then goes by its own switch. Both caches check what
 /// they hold before using it, so turning them on and off mid-run is safe.
 pub(crate) fn caches_ab() -> Option<bool> {
+    if let Some(on) = larp_core::ab::on("caches") {
+        CACHES_MODE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+        return Some(on);
+    }
     static AB: OnceLock<bool> = OnceLock::new();
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     if !*AB.get_or_init(|| {
@@ -123,7 +193,7 @@ where
         let part: Vec<T> = chunk.to_vec();
         let tx = done_tx.clone();
         let job: Job = Box::new(move || {
-            let out: Vec<R> = part.iter().map(|t| look(t, ctx)).collect();
+            let out: Vec<R> = share(&part, look, ctx);
             let _ = tx.send((k, out));
         });
         if worker.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
@@ -135,7 +205,7 @@ where
     }
     drop(done_tx);
     let mut results: Vec<Option<Vec<R>>> = (0..chunks.len()).map(|_| None).collect();
-    results[0] = Some(chunks[0].iter().map(|t| look(t, ctx)).collect());
+    results[0] = Some(share(chunks[0], look, ctx));
     for _ in 0..sent {
         let (k, out) = done_rx.recv().ok()?;
         results[k] = Some(out);
@@ -148,4 +218,30 @@ where
         }
     }
     Some(all)
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+
+    // Item 2 finds its lock held the first time: it is left, the rest go on,
+    // and it is looked at again at the end; the results keep their order.
+    #[test]
+    fn a_left_look_is_done_again_at_the_end() {
+        thread_local! { static TRIES: Cell<u32> = const { Cell::new(0) }; }
+        fn look(&i: &u32, _: usize) -> (u32, bool) {
+            let may_leave = take_no_wait();
+            // A second making inside the same look may not leave.
+            assert!(!take_no_wait());
+            if i == 2 && TRIES.with(|t| t.replace(t.get() + 1)) == 0 {
+                assert!(may_leave);
+                mark_left();
+            }
+            (i, may_leave)
+        }
+        let out = skipping(&[1, 2, 3], look, 0);
+        assert_eq!(out, [(1, true), (2, false), (3, true)]);
+        assert_eq!(TRIES.with(Cell::get), 2);
+        assert!(!take_no_wait());
+    }
 }

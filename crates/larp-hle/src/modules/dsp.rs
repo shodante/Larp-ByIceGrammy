@@ -10,14 +10,20 @@
 //! overrun. Commands complete when submitted here.
 //!
 //! Mono 1024-sample convolution streams are computed on the CPU using
-//! partitioned frequency-domain convolution with a 2048-point radix-2 FFT.
-//! Unsupported stream kinds, channel counts, or block sizes output silence.
+//! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
+//! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
+//! channel counts, or block sizes output silence.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{Ordering, fence};
-use std::sync::{Mutex, OnceLock};
+
+mod convolution;
+mod fft;
+
+use convolution::ConvolutionState;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -32,326 +38,6 @@ const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
-const FFT_SIZE: usize = 2048;
-const HALF_BINS: usize = 1024;
-const FFT_LOG2: u32 = 11;
-const IR_SENTINEL: u32 = 0xFFFF_ACE1;
-const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
-
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-struct Complex {
-    re: f32,
-    im: f32,
-}
-
-impl Complex {
-    const ZERO: Self = Self { re: 0.0, im: 0.0 };
-
-    #[inline]
-    fn conj(self) -> Self {
-        Self {
-            re: self.re,
-            im: -self.im,
-        }
-    }
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self {
-            re: self.re * rhs.re - self.im * rhs.im,
-            im: self.re * rhs.im + self.im * rhs.re,
-        }
-    }
-
-    #[inline]
-    fn mul_add_to(&self, rhs: Self, acc: &mut Self) {
-        acc.re += self.re * rhs.re - self.im * rhs.im;
-        acc.im += self.re * rhs.im + self.im * rhs.re;
-    }
-}
-
-struct FftPlan {
-    /// The full 2048-point transform's (the tests' reference).
-    #[cfg_attr(not(test), allow(dead_code))]
-    bit_rev: [u16; FFT_SIZE],
-    /// Bit reversal of a half-size (1024-point) transform.
-    bit_rev_half: [u16; HALF_BINS],
-    fwd_twiddles: Vec<Complex>,
-    inv_twiddles: Vec<Complex>,
-}
-
-static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
-
-fn fft_plan() -> &'static FftPlan {
-    FFT_PLAN.get_or_init(|| {
-        let mut bit_rev = [0u16; FFT_SIZE];
-        let shift = u16::BITS - FFT_LOG2;
-        for i in 0..FFT_SIZE {
-            bit_rev[i] = (i as u16).reverse_bits() >> shift;
-        }
-        let mut bit_rev_half = [0u16; HALF_BINS];
-        for (i, r) in bit_rev_half.iter_mut().enumerate() {
-            *r = (i as u16).reverse_bits() >> (shift + 1);
-        }
-        let mut fwd_twiddles = Vec::with_capacity(FFT_SIZE - 1);
-        let mut inv_twiddles = Vec::with_capacity(FFT_SIZE - 1);
-        for stage in 0..FFT_LOG2 {
-            let half = 1usize << stage;
-            let len = (half << 1) as f64;
-            for k in 0..half {
-                let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
-                let (sin, cos) = angle.sin_cos();
-                fwd_twiddles.push(Complex {
-                    re: cos as f32,
-                    im: -sin as f32,
-                });
-                inv_twiddles.push(Complex {
-                    re: cos as f32,
-                    im: sin as f32,
-                });
-            }
-        }
-        FftPlan {
-            bit_rev,
-            bit_rev_half,
-            fwd_twiddles,
-            inv_twiddles,
-        }
-    })
-}
-
-/// In-place radix-2 DIT FFT (unnormalized for both forward and inverse).
-#[cfg(test)]
-fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
-    fft_n(&mut buf[..], &fft_plan().bit_rev, inverse);
-}
-
-/// In-place radix-2 DIT FFT of `buf.len()` points (2048 or 1024), with that
-/// size's bit reversal (unnormalized for both forward and inverse).
-fn fft_n(buf: &mut [Complex], bit_rev: &[u16], inverse: bool) {
-    let plan = fft_plan();
-    let size = buf.len();
-    debug_assert_eq!(bit_rev.len(), size);
-    for i in 0..size {
-        let j = bit_rev[i] as usize;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-    let twiddles_all = if inverse {
-        &plan.inv_twiddles
-    } else {
-        &plan.fwd_twiddles
-    };
-    let mut half = 1usize;
-    while half < size {
-        let twiddles = &twiddles_all[(half - 1)..(half - 1 + half)];
-        for block in buf.chunks_exact_mut(half << 1) {
-            let (lo, hi) = block.split_at_mut(half);
-            for ((u, v), w) in lo.iter_mut().zip(hi.iter_mut()).zip(twiddles) {
-                let t = v.mul(*w);
-                let a = *u;
-                *u = Complex {
-                    re: a.re + t.re,
-                    im: a.im + t.im,
-                };
-                *v = Complex {
-                    re: a.re - t.re,
-                    im: a.im - t.im,
-                };
-            }
-        }
-        half <<= 1;
-    }
-}
-
-/// `acc[b] += x[b] * h[b]` for every bin (Ice Grammy's laptop: with AVX2 and FMA
-/// where the processor has them, found once).
-fn mac(acc: &mut [Complex], x: &[Complex], h: &[Complex]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        static FAST: OnceLock<bool> = OnceLock::new();
-        if *FAST.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
-            // SAFETY: the processor has AVX2 and FMA.
-            unsafe { mac_avx2(acc, x, h) };
-            return;
-        }
-    }
-    mac_plain(acc, x, h);
-}
-
-#[inline(always)]
-fn mac_plain(acc: &mut [Complex], x: &[Complex], h: &[Complex]) {
-    for ((a, x), h) in acc.iter_mut().zip(x).zip(h) {
-        x.mul_add_to(*h, a);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn mac_avx2(acc: &mut [Complex], x: &[Complex], h: &[Complex]) {
-    use std::arch::x86_64::*;
-    let n = acc.len().min(x.len()).min(h.len());
-    let quads = n / 4;
-    let (pa, px, ph) = (acc.as_mut_ptr().cast::<f32>(), x.as_ptr().cast::<f32>(), h.as_ptr().cast::<f32>());
-    // SAFETY: 4 bins (8 floats) at a time within `n` bins of each slice;
-    // `Complex` is two f32 (re, im) in order.
-    unsafe {
-        for q in 0..quads {
-            let o = q * 8;
-            let xv = _mm256_loadu_ps(px.add(o));
-            let hv = _mm256_loadu_ps(ph.add(o));
-            let av = _mm256_loadu_ps(pa.add(o));
-            // (xr hr - xi hi, xr hi + xi hr)
-            let h_re = _mm256_moveldup_ps(hv);
-            let h_im = _mm256_movehdup_ps(hv);
-            let x_sw = _mm256_permute_ps(xv, 0b10_11_00_01);
-            let t = _mm256_mul_ps(x_sw, h_im);
-            let prod = _mm256_fmaddsub_ps(xv, h_re, t);
-            _mm256_storeu_ps(pa.add(o), _mm256_add_ps(av, prod));
-        }
-    }
-    mac_plain(&mut acc[quads * 4..n], &x[quads * 4..n], &h[quads * 4..n]);
-}
-
-struct ConvolutionState {
-    ir_partitions: Vec<Complex>,
-    num_partitions: usize,
-    ring: Vec<Complex>,
-    ring_head: usize,
-    fft_buf: Box<[Complex; FFT_SIZE]>,
-    /// The half-size transforms' buffer.
-    half: Box<[Complex; HALF_BINS]>,
-}
-
-impl ConvolutionState {
-    /// Parses a partitioned frequency-domain IR for mono 1024-sample convolution.
-    fn from_desc(desc: &StreamDesc) -> Option<Self> {
-        let (kind, frames, channels, ir_floats, ir) =
-            (desc.kind, desc.frames, desc.channels, desc.ir_floats, desc.ir);
-        if kind != CONVOLUTION || channels != 1 || frames != BLOCK_SIZE as u32 || ir.is_null() {
-            return None;
-        }
-        let mut num_partitions = (ir_floats as usize) / FFT_SIZE;
-        if num_partitions == 0 {
-            return None;
-        }
-        // SAFETY: `ir` is non-null and the title provides at least `ir_floats` f32 values.
-        let ir_slice = unsafe { std::slice::from_raw_parts(ir, num_partitions * FFT_SIZE) };
-        if ir_slice[(num_partitions - 1) * FFT_SIZE].to_bits() == IR_SENTINEL {
-            num_partitions -= 1;
-        }
-        if num_partitions == 0 {
-            return None;
-        }
-        let mut ir_partitions = Vec::with_capacity(num_partitions * HALF_BINS);
-        for p in 0..num_partitions {
-            let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
-            for b in 0..HALF_BINS {
-                ir_partitions.push(Complex {
-                    re: part[2 * b],
-                    im: part[2 * b + 1],
-                });
-            }
-        }
-        Some(Self {
-            ir_partitions,
-            num_partitions,
-            ring: vec![Complex::ZERO; num_partitions * HALF_BINS],
-            ring_head: 0,
-            fft_buf: Box::new([Complex::ZERO; FFT_SIZE]),
-            half: Box::new([Complex::ZERO; HALF_BINS]),
-        })
-    }
-
-    /// Ice Grammy's laptop: the 2048-point transforms of real signals done as
-    /// 1024-point complex ones (even samples as real parts, odd as
-    /// imaginary) plus a split pass: half the work, the same bins.
-    fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        let plan = fft_plan();
-        // W^k = e^{-2 pi i k / 2048}, k < 1024: the last stage's twiddles.
-        let fwd_w = &plan.fwd_twiddles[HALF_BINS - 1..HALF_BINS - 1 + HALF_BINS];
-        let inv_w = &plan.inv_twiddles[HALF_BINS - 1..HALF_BINS - 1 + HALF_BINS];
-        let z = &mut self.half[..];
-        // The block, zero padded to 2048: 1024 samples, 512 pairs.
-        for (n, c) in z[..BLOCK_SIZE / 2].iter_mut().enumerate() {
-            *c = Complex {
-                re: input[2 * n],
-                im: input[2 * n + 1],
-            };
-        }
-        z[BLOCK_SIZE / 2..].fill(Complex::ZERO);
-        fft_n(z, &plan.bit_rev_half, false);
-
-        // X[k] = E[k] + W^k O[k], E = (Z[k] + conj Z[-k]) / 2,
-        // O = (Z[k] - conj Z[-k]) / 2i, straight into the ring.
-        let head_offset = self.ring_head * HALF_BINS;
-        let spectrum = &mut self.ring[head_offset..head_offset + HALF_BINS];
-        for k in 0..HALF_BINS {
-            let a = z[k];
-            let b = z[(HALF_BINS - k) % HALF_BINS].conj();
-            let e = Complex {
-                re: 0.5 * (a.re + b.re),
-                im: 0.5 * (a.im + b.im),
-            };
-            let o = Complex {
-                re: 0.5 * (a.im - b.im),
-                im: -0.5 * (a.re - b.re),
-            };
-            let t = o.mul(fwd_w[k]);
-            spectrum[k] = Complex {
-                re: e.re + t.re,
-                im: e.im + t.im,
-            };
-        }
-
-        self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
-        for k in 0..self.num_partitions {
-            let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
-            let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
-            let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
-            mac(&mut self.fft_buf[..HALF_BINS], x_part, ir_part);
-        }
-
-        self.ring_head = (self.ring_head + 1) % self.num_partitions;
-
-        // The inverse of the Hermitian spectrum these bins make (bin 1024
-        // zero; bin 0's imaginary part gives only imaginary output, which
-        // was never read): Z[k] = E'[k] + i O'[k], E' = Y[k] + conj Y[1024-k],
-        // O' = (Y[k] - conj Y[1024-k]) e^{2 pi i k / 2048}; its 1024-point
-        // inverse holds output 2n as real part and 2n + 1 as imaginary.
-        let y = &self.fft_buf[..HALF_BINS];
-        let z = &mut self.half[..];
-        for k in 0..HALF_BINS {
-            let a = if k == 0 { Complex { re: y[0].re, im: 0.0 } } else { y[k] };
-            let b = if k == 0 { Complex::ZERO } else { y[HALF_BINS - k].conj() };
-            let e = Complex {
-                re: a.re + b.re,
-                im: a.im + b.im,
-            };
-            let o = Complex {
-                re: a.re - b.re,
-                im: a.im - b.im,
-            }
-            .mul(inv_w[k]);
-            z[k] = Complex {
-                re: e.re - o.im,
-                im: e.im + o.re,
-            };
-        }
-        fft_n(z, &plan.bit_rev_half, true);
-
-        let gain_start = gains[0];
-        let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-        for i in 0..BLOCK_SIZE {
-            let gain = gain_start + gain_step * (i as f32);
-            let c = z[(BLOCK_SIZE + i) / 2];
-            let sample = if i % 2 == 0 { c.re } else { c.im };
-            output[i] = sample * IFFT_SCALE * gain;
-        }
-    }
-}
 
 pub struct Dsp {
     max_streams: u32,
@@ -581,198 +267,25 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
+    StreamDesc {
+        kind,
+        options: 0,
+        frames,
+        channels,
+        ir_floats: ir.len() as u32,
+        ir: if ir.is_empty() {
+            std::ptr::null()
+        } else {
+            ir.as_ptr()
+        },
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::fft::{FFT_SIZE, IFFT_SCALE};
     use super::*;
-
-    fn make_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
-        StreamDesc {
-            kind,
-            options: 0,
-            frames,
-            channels,
-            ir_floats: ir.len() as u32,
-            ir: if ir.is_empty() {
-                std::ptr::null()
-            } else {
-                ir.as_ptr()
-            },
-        }
-    }
-
-    /// The half-size transforms give what the full 2048-point ones gave
-    /// (the convolution before Ice Grammy's laptop change, kept here as reference).
-    #[test]
-    fn half_size_matches_full_transform() {
-        let mut seed = 3u32;
-        let mut rnd = move || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) as f32 / 16_777_216.0 - 0.5
-        };
-        let ir: Vec<f32> = (0..5 * FFT_SIZE).map(|_| rnd() * 0.1).collect();
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).unwrap();
-        let parts = conv.num_partitions;
-        let irp = conv.ir_partitions.clone();
-        let mut ring = vec![Complex::ZERO; parts * HALF_BINS];
-        let mut head = 0;
-        let mut buf = Box::new([Complex::ZERO; FFT_SIZE]);
-        let mut worst = 0f32;
-        for block in 0..9 {
-            let input: Vec<f32> = (0..BLOCK_SIZE).map(|_| rnd()).collect();
-            let gains = [0.5 + block as f32 * 0.1, 0.9];
-            let mut output = vec![0.0f32; BLOCK_SIZE];
-            conv.process(&input, &mut output, gains);
-            // Reference: the full-size algorithm.
-            for i in 0..FFT_SIZE {
-                buf[i] = Complex { re: if i < BLOCK_SIZE { input[i] } else { 0.0 }, im: 0.0 };
-            }
-            fft(&mut buf, false);
-            ring[head * HALF_BINS..(head + 1) * HALF_BINS].copy_from_slice(&buf[..HALF_BINS]);
-            buf[..HALF_BINS].fill(Complex::ZERO);
-            for k in 0..parts {
-                let slot = (head + parts - k) % parts;
-                for b in 0..HALF_BINS {
-                    ring[slot * HALF_BINS + b].mul_add_to(irp[k * HALF_BINS + b], &mut buf[b]);
-                }
-            }
-            head = (head + 1) % parts;
-            buf[HALF_BINS] = Complex::ZERO;
-            for b in 1..HALF_BINS {
-                buf[FFT_SIZE - b] = buf[b].conj();
-            }
-            fft(&mut buf, true);
-            let step = (gains[1] - gains[0]) / BLOCK_SIZE as f32;
-            for i in 0..BLOCK_SIZE {
-                let want = buf[BLOCK_SIZE + i].re * IFFT_SCALE * (gains[0] + step * i as f32);
-                worst = worst.max((output[i] - want).abs());
-            }
-        }
-        assert!(worst < 1e-4, "largest difference {worst}");
-    }
-
-    /// Ice Grammy's laptop: convolution speed and a checksum of its output, to
-    /// compare builds and changes
-    /// (`cargo test --release -p larp-hle bench_convolution -- --ignored --nocapture`).
-    #[test]
-    #[ignore]
-    fn bench_convolution() {
-        let mut seed = 7u32;
-        let mut rnd = move || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) as f32 / 16_777_216.0 - 0.5
-        };
-        let ir: Vec<f32> = (0..48 * FFT_SIZE).map(|_| rnd() * 0.01).collect();
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).unwrap();
-        let input: Vec<f32> = (0..BLOCK_SIZE).map(|_| rnd()).collect();
-        let mut output = vec![0.0f32; BLOCK_SIZE];
-        let mut sum = 0.0f64;
-        for _ in 0..64 {
-            conv.process(&input, &mut output, [1.0, 1.0]);
-            sum += output.iter().map(|&x| f64::from(x).abs()).sum::<f64>();
-        }
-        let mut best = f64::MAX;
-        for _ in 0..7 {
-            let t = std::time::Instant::now();
-            for _ in 0..200 {
-                conv.process(std::hint::black_box(&input), &mut output, [1.0, 1.0]);
-            }
-            best = best.min(t.elapsed().as_secs_f64());
-        }
-        println!("convolution (48 partitions): {:.2} us per block, checksum {sum:.4}", best * 1e6 / 200.0);
-        let mut buf = Box::new([Complex::ZERO; FFT_SIZE]);
-        let t = std::time::Instant::now();
-        for _ in 0..2000 {
-            fft(std::hint::black_box(&mut buf), false);
-        }
-        println!("fft 2048: {:.2} us", t.elapsed().as_secs_f64() * 1e6 / 2000.0);
-    }
-
-    #[test]
-    fn convolution_bin_scale_and_gain_ramp() {
-        let mut ir = vec![0.0f32; FFT_SIZE];
-        ir[2 * 4] = 1.0;
-
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).expect("mono 1024 convolution");
-
-        let mut input = vec![0.0f32; BLOCK_SIZE];
-        input[0] = 1.0;
-        let mut output = vec![0.0f32; BLOCK_SIZE];
-
-        conv.process(&input, &mut output, [0.25, 0.75]);
-
-        for (i, &sample) in output.iter().enumerate() {
-            let n = (BLOCK_SIZE + i) as f32;
-            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
-            let expected =
-                2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
-                    * IFFT_SCALE
-                    * gain;
-            assert!(
-                (sample - expected).abs() < 1e-5,
-                "sample {i}: got {sample}, expected {expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn ir_sentinel_skips_final_partition() {
-        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
-        ir[FFT_SIZE] = f32::from_bits(IR_SENTINEL);
-        ir[FFT_SIZE + 2 * 4] = 1.0;
-
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).expect("1 valid partition remains");
-        assert_eq!(conv.num_partitions, 1);
-
-        let mut impulse = vec![0.0f32; BLOCK_SIZE];
-        impulse[0] = 1.0;
-        let zeros = vec![0.0f32; BLOCK_SIZE];
-        let mut output = vec![1.0f32; BLOCK_SIZE];
-
-        conv.process(&impulse, &mut output, [1.0, 1.0]);
-        assert!(output.iter().all(|&s| s.abs() < 1e-6));
-
-        conv.process(&zeros, &mut output, [1.0, 1.0]);
-        assert!(output.iter().all(|&s| s.abs() < 1e-6));
-
-        let mut only_sentinel = vec![0.0f32; FFT_SIZE];
-        only_sentinel[0] = f32::from_bits(IR_SENTINEL);
-        let empty_desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &only_sentinel);
-        assert!(ConvolutionState::from_desc(&empty_desc).is_none());
-    }
-
-    #[test]
-    fn spectrum_ring_delays_by_partition() {
-        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
-        ir[FFT_SIZE + 2 * 4] = 1.0;
-
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).expect("2-partition convolution");
-
-        let mut impulse = vec![0.0f32; BLOCK_SIZE];
-        impulse[0] = 1.0;
-        let zeros = vec![0.0f32; BLOCK_SIZE];
-        let mut output = vec![0.0f32; BLOCK_SIZE];
-
-        conv.process(&impulse, &mut output, [1.0, 1.0]);
-        assert!(output.iter().all(|&s| s.abs() < 1e-6));
-
-        conv.process(&zeros, &mut output, [1.0, 1.0]);
-        for (i, &sample) in output.iter().enumerate() {
-            let n = (BLOCK_SIZE + i) as f32;
-            let expected =
-                2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos() * IFFT_SCALE;
-            assert!(
-                (sample - expected).abs() < 1e-5,
-                "delayed sample {i}: got {sample}, expected {expected}"
-            );
-        }
-
-        conv.process(&zeros, &mut output, [1.0, 1.0]);
-        assert!(output.iter().all(|&s| s.abs() < 1e-6));
-    }
 
     #[test]
     fn unsupported_modes_output_silence_and_publish_completion() {
@@ -789,20 +302,22 @@ mod tests {
         assert_eq!(hr, S_OK);
         assert!(!dsp.is_null());
 
-        for (kind, channels) in [(CONVOLUTION, 2), (2, 1)] {
-            let desc = make_desc(kind, BLOCK_SIZE as u32, channels, &[]);
+        let dummy_ir = vec![1.0f32; FFT_SIZE];
+        for (kind, frames, channels, ir) in [
+            (CONVOLUTION, BLOCK_SIZE as u32, 2, &[][..]),
+            (CONVOLUTION, 0x200, 1, dummy_ir.as_slice()),
+            (2, BLOCK_SIZE as u32, 1, &[][..]),
+        ] {
+            let desc = test_desc(kind, frames, channels, ir);
             let mut status_ptr = std::ptr::null();
             let mut stream = std::ptr::null_mut();
-            assert_eq!(
-                XDspActivate(dsp, &desc, &mut status_ptr, &mut stream),
-                S_OK
-            );
+            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
             assert!(!status_ptr.is_null());
             assert!(!stream.is_null());
 
-            let samples = BLOCK_SIZE * channels as usize;
+            let samples = (frames * channels) as usize;
             let input = vec![1.0f32; samples];
-            let mut output = vec![1.0f32; samples];
+            let mut output = vec![1.0f32; samples + 16];
             let cmd = Command {
                 gains: [1.0, 1.0],
                 input: input.as_ptr(),
@@ -812,7 +327,8 @@ mod tests {
             let mut ticket = 0u32;
             assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
             assert_eq!(ticket, 1);
-            assert!(output.iter().all(|&s| s == 0.0));
+            assert!(output[..samples].iter().all(|&s| s == 0.0));
+            assert!(output[samples..].iter().all(|&s| s == 1.0));
 
             // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
             let status = unsafe { &*status_ptr };
@@ -824,5 +340,95 @@ mod tests {
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn active_mono_convolution_runs_through_submit_command() {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                4,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = 1.0;
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        let cmd = Command {
+            gains: [0.25, 0.75],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0u32;
+        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        assert_eq!(ticket, 1);
+
+        // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
+        let status = unsafe { &*status_ptr };
+        assert_eq!(
+            (status.submitted, status.completed, status.result),
+            (1, 1, S_OK)
+        );
+
+        for (i, &sample) in output.iter().enumerate() {
+            let n = (BLOCK_SIZE + i) as f32;
+            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+            let expected = 2.0
+                * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
+                * IFFT_SCALE
+                * gain;
+            assert!(
+                (sample - expected).abs() < 1e-5,
+                "sample {i}: {sample} vs {expected}"
+            );
+        }
+
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+}
+
+/// Sizes and offsets matching GDK `xdspaudio.h`.
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_console() {
+        assert_layout!(StreamDesc, 28, {
+            kind: 0,
+            options: 4,
+            frames: 8,
+            channels: 12,
+            ir_floats: 16,
+            ir: 20,
+        });
+        assert_layout!(Status, 16, {
+            submitted: 0,
+            completed: 4,
+            reserved: 8,
+            result: 12,
+        });
+        assert_layout!(Command, 32, {
+            gains: 0,
+            input: 8,
+            output: 16,
+            reserved: 24,
+        });
     }
 }

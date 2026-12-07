@@ -9,12 +9,13 @@ Todo viene en un solo zip: no hace falta descargar nada más. Necesitas el juego
 
 | Versión | Descarga directa |
 |---|---|
-| **1.2.3** (la recomendada) | [![Descargar 1.2.3](https://img.shields.io/badge/%E2%AC%87%20Descargar-1.2.3-2ea44f?style=for-the-badge)](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.3-IceGrammy-completo.zip)<br><sub>zip completo, 75 MB</sub> |
-| **1.2.0** | [![Descargar 1.2.0](https://img.shields.io/badge/%E2%AC%87%20Descargar-1.2.0-0969da?style=for-the-badge)](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.0-IceGrammy-completo.zip)<br><sub>zip completo, 75 MB</sub> |
+| **1.2.4** (la recomendada) | [![Descargar 1.2.4](https://img.shields.io/badge/%E2%AC%87%20Descargar-1.2.4-2ea44f?style=for-the-badge)](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.4-IceGrammy-completo.zip)<br><sub>zip completo, 78 MB</sub> |
+| **1.2.3** | [![Descargar 1.2.3](https://img.shields.io/badge/%E2%AC%87%20Descargar-1.2.3-0969da?style=for-the-badge)](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.3-IceGrammy-completo.zip)<br><sub>zip completo, 75 MB</sub> |
+| **1.2.0** | [![Descargar 1.2.0](https://img.shields.io/badge/%E2%AC%87%20Descargar-1.2.0-6e7781?style=for-the-badge)](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.0-IceGrammy-completo.zip)<br><sub>zip completo, 75 MB</sub> |
 
 **La primera vez:**
 
-1. **Descarga** el zip de tu versión: aprieta el botón verde (1.2.3) o el azul (1.2.0) de arriba y se baja solo.
+1. **Descarga** el zip de tu versión: aprieta el botón de arriba y se baja solo. El verde (1.2.4) es el recomendado.
 2. **Extráelo** donde quieras (clic derecho → Extraer todo). Queda una carpeta `Larp`.
 3. Abre `Larp` y corre **`configure.cmd`**: te pide la carpeta del juego (la que tiene `game_scarlett_master.exe`).
    Es obligatorio: sin este paso, `series-s.cmd` se cierra con el aviso "run configure.cmd first".
@@ -35,8 +36,9 @@ Todo viene en un solo zip: no hace falta descargar nada más. Necesitas el juego
 > | Reverb del audio con FFT de mitad de tamaño y AVX2 | 51 → 19 µs por bloque |
 > | Driver de NVIDIA sin re-optimizar en segundo plano | frames de 55–63 ms vuelven a ~35 ms |
 > | Shaders lentos: se salta el objeto en vez de congelar | sin congelones de 1–3 s |
+> | Candados de las vistas repartidos (1.2.4) | tirones 8,7 → 4,4 por minuto; espera de candados 35 s → 3 s |
 >
-> Además: ajustes en español para laptops de 6 GB de VRAM.
+> Además: ajustes en español, y en la 1.2.4 se ajustan solos según la RAM, la tarjeta y los núcleos de tu PC.
 
 El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy's laptop".
 
@@ -44,8 +46,10 @@ El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy
 
 | Rama | Base | Para quién |
 |---|---|---|
-| `main` | larp **1.2.3** | La recomendada: la más rápida y con menos tirones. |
-| `v1.2.0` | larp **1.2.0** | La versión en la que más trabajamos; queda por si la 1.2.3 te da problemas. |
+| `main` | larp **1.2.4** | La recomendada: la mitad de tirones que la 1.2.3 y se ajusta sola a tu PC. |
+| `v1.2.4` | larp **1.2.4** | El mismo código de `main`, con cada cambio en su commit. |
+| `v1.2.3` | larp **1.2.3** | La anterior; queda por si la 1.2.4 te da problemas. |
+| `v1.2.0` | larp **1.2.0** | La versión en la que más trabajamos; queda por si las otras te dan problemas. |
 
 ## Mejoras que hicimos nosotros (detalle)
 
@@ -73,17 +77,25 @@ El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy
 - Cachés de búsqueda del emulador prendidas (`LARP_COPY_MEMO`, `LARP_TEXTURE_AT_CACHE`, que venían apagadas). Medido en la misma partida, alternando cada 30 s: **16,3 → 17,4 fps**.
 - 6 hilos ayudantes en la pasada de memoria y `stream_budget = 3000`.
 
+**Solo en la 1.2.4**
+- Candados de las vistas repartidos (`LARP_DESCRIPTOR_STRIPES=1`): con 6 hilos ayudantes se esperaban entre ellos. Medido contra la 1.2.3: **8,7 → 4,4 tirones por minuto**, la espera de candados **35 s → 3 s**, el peor tirón 3,5 → 1,2–2,6 s, con los mismos fps.
+- Ajuste automático (`bin\auto.ps1`): los ajustes que dicen `auto` se eligen según tu PC al abrir el juego (caché en RAM, hilos ayudantes, núcleos reservados y `stream_budget`).
+- Pruebas medidas que quedaron así: caché en RAM prendida (**+1,2 fps**), shaders en segundo plano con pausa cuando el juego va lento (**3,7–4,1 contra 4,9–5,4 tirones por minuto**).
+
 **Comodidad**
 - Menús en español, ventana sin bordes, mouse y teclado sin esperar un control, cámara con mouse directa 1:1.
 - El límite de fps (30/40/60) se elige en el menú del juego (F10 → Imagen) en vez de quedar fijo.
 
 ## Ajusta según tu PC
 
+En la **1.2.4** no hace falta tocar nada: al abrir el juego, la ventana dice qué eligió ("ajuste automatico: ..."). Si quieres otro valor, escribe el número en vez de `auto`.
+
 Todo está en `Larp\bin\launch.ps1`, con un comentario en español en cada línea. Para desactivar un ajuste, pon `#` al inicio de su línea.
+En la 1.2.3 y la 1.2.0:
 
 | Tu PC | Cambia |
 |---|---|
-| 16 GB de RAM | `LARP_DSTORAGE_RAM_MB` a `1536` (con 24 GB usamos 3072). |
+| 16 GB de RAM | `LARP_DSTORAGE_RAM_MB` a `1024` (con 24 GB, 2048). |
 | 8 GB de VRAM o más | `stream_budget = default` en `options.ini`. |
 | CPU de 6 núcleos | `LARP_HEAP_PASS_THREADS` a `3`. |
 | Quieres ray tracing | Pon `#` en la línea de `LARP_RT_OFF`. |

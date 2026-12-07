@@ -1689,8 +1689,32 @@ impl HostHeap {
             return None;
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
+        // Ice Grammy: only the first making of a helper's look may leave its slot
+        // (`crate::heappool::share`); any other making inside it waits.
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let may_leave = crate::heappool::take_no_wait();
+        // Cambio (Ice Grammy): la espera por el candado, cuando otro hilo lo tiene, se suma para el
+        // registro de tirones (crate::hitch::HEAP_PARTS[8] y [9]); sin espera no se mide nada.
+        #[cfg(not(feature = "diagnostics"))]
+        let _made_guard = match stripe.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Ice Grammy: a heap pass helper with the skip on (`crate::heappool::skip_on`)
+                // leaves the slot for the end of its share instead of waiting. Nothing
+                // was read or changed yet, so trying again later is the same look.
+                if may_leave {
+                    crate::heappool::mark_left();
+                    return None;
+                }
+                let t = std::time::Instant::now();
+                let g = stripe.lock().unwrap_or_else(|e| e.into_inner());
+                use std::sync::atomic::Ordering::Relaxed;
+                crate::hitch::HEAP_PARTS[8].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                crate::hitch::HEAP_PARTS[9].fetch_add(1, Relaxed);
+                g
+            }
+        };
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -4592,6 +4616,32 @@ mod tests {
     fn the_host_takes_every_null_view_description() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::core::Interface;
+        // Turning the debug layer on removes every device the process has
+        // made already, the host's that the other hardware tests share among
+        // them, and every later one then fails to make a device (0x887A0007).
+        // So this runs in a process of its own.
+        const CHILD: &str = "LARP_TEST_DEBUG_LAYER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args([
+                        "--exact",
+                        "descriptor::host::tests::the_host_takes_every_null_view_description",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("the test binary started again");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
         // SAFETY: plain D3D12 calls on objects made here; slot 0 of the heap.
         unsafe {
             let mut debug: Option<ID3D12Debug> = None;
