@@ -34,6 +34,31 @@ pub(crate) fn on_now() -> bool {
     on
 }
 
+/// Ice Grammy's laptop: `LARP_CACHES_AB=1`: the opt-in lookup caches
+/// (`LARP_COPY_MEMO`, `LARP_TEXTURE_AT_CACHE`) on for 30 s, off for 30 s, in
+/// turn, to compare both in one run (the heap pass line says which). `None`
+/// without it: each cache then goes by its own switch. Both caches check what
+/// they hold before using it, so turning them on and off mid-run is safe.
+pub(crate) fn caches_ab() -> Option<bool> {
+    static AB: OnceLock<bool> = OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    if !*AB.get_or_init(|| {
+        let on = std::env::var("LARP_CACHES_AB").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_CACHES_AB=1: lookup caches (copy memo, texture_at) on and off every 30 s");
+        }
+        on
+    }) {
+        return None;
+    }
+    let on = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 30) % 2 == 0;
+    CACHES_MODE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    Some(on)
+}
+
+/// For the log: 0 no caches A/B, 1 caches on, 2 off (the last asked).
+pub(crate) static CACHES_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// For the log: 0 no A/B, 1 helpers on, 2 off (the last pass's).
 pub(crate) static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 

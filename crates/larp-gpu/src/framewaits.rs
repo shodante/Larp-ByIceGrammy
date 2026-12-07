@@ -87,6 +87,16 @@ static AFTER_PRESENT: [[AtomicU64; SLICES]; 2] = [const { [const { AtomicU64::ne
 static PRESENT_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Nanoseconds since the first look at the clock here.
+/// Ice Grammy's laptop: whether the title's frame chain is measured: with
+/// `LARP_CARD_TIMES`, or alone with `LARP_FRAME_CHAIN=1` (no timestamps on
+/// the card; the report then follows the heap pass line, every 5 s).
+pub(crate) fn chain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::cardzones::times() || std::env::var("LARP_FRAME_CHAIN").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
 fn now() -> u64 {
     static FIRST: OnceLock<Instant> = OnceLock::new();
     FIRST.get_or_init(Instant::now).elapsed().as_nanos() as u64
@@ -94,7 +104,7 @@ fn now() -> u64 {
 
 /// `what` happens now.
 pub(crate) fn happened(what: Then) {
-    if !crate::cardzones::times() {
+    if !chain() {
         return;
     }
     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
@@ -122,7 +132,7 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    if !chain() || INSIDE.replace(true) {
         return Timed(None);
     }
     match what {
@@ -147,7 +157,7 @@ impl Drop for Timed {
 
 /// A wait for a frame event slept `us` microseconds.
 pub(crate) fn slept(us: u64) {
-    if us > 0 && crate::cardzones::times() {
+    if us > 0 && chain() {
         SLEPT[0].fetch_add(1, Relaxed);
         SLEPT[1].fetch_add(us, Relaxed);
     }
@@ -171,7 +181,7 @@ const PENDING_MOST: usize = 4096;
 
 /// The title called a queue's `Signal` of `fence` to `value`.
 pub(crate) fn signalled(fence: usize, value: u64) {
-    if !crate::cardzones::times() {
+    if !chain() {
         return;
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,7 +194,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
 /// `fence` has taken `value`: the title's signals of it up to there have
 /// what they asked for.
 pub(crate) fn reached(fence: usize, value: u64) {
-    if !crate::cardzones::times() {
+    if !chain() {
         return;
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,7 +258,7 @@ thread_local! {
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
-    if !crate::cardzones::times() {
+    if !chain() {
         return sleep();
     }
     let key = at + 1;

@@ -3123,6 +3123,9 @@ fn parse_texture_at_cache(raw: Option<&str>) -> bool {
 /// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
 /// off / `0`; `1`/`on`/`true`/`yes` enables).
 fn texture_at_cache_on() -> bool {
+    if let Some(on) = crate::heappool::caches_ab() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
