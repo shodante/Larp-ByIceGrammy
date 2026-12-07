@@ -24,6 +24,10 @@ struct Pool {
 /// `LARP_HEAP_PASS_AB=1`: helpers on for 30 s, off for 30 s, in turn, to
 /// compare both in one run (the log's heap pass line says which).
 pub(crate) fn on_now() -> bool {
+    if let Some(on) = larp_core::ab::on("helpers") {
+        MODE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+        return on;
+    }
     static AB: OnceLock<bool> = OnceLock::new();
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     if !*AB.get_or_init(|| std::env::var("LARP_HEAP_PASS_AB").is_ok_and(|v| v.trim() == "1")) {
@@ -40,6 +44,10 @@ pub(crate) fn on_now() -> bool {
 /// without it: each cache then goes by its own switch. Both caches check what
 /// they hold before using it, so turning them on and off mid-run is safe.
 pub(crate) fn caches_ab() -> Option<bool> {
+    if let Some(on) = larp_core::ab::on("caches") {
+        CACHES_MODE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+        return Some(on);
+    }
     static AB: OnceLock<bool> = OnceLock::new();
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     if !*AB.get_or_init(|| {

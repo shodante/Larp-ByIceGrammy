@@ -1638,6 +1638,10 @@ fn title_busy() -> bool {
     if ms == 0 {
         return false;
     }
+    // Ice Grammy: `LARP_AB=prewarm`: while off, the listed ones do not pause.
+    if larp_core::ab::on("prewarm") == Some(false) {
+        return false;
+    }
     // (when the window began, the frame then, the answer of the last window)
     static WINDOW: std::sync::Mutex<Option<(Instant, u64, bool)>> = std::sync::Mutex::new(None);
     static PAUSED: AtomicU64 = AtomicU64::new(0);

@@ -14010,10 +14010,11 @@ impl Meter {
             let parts: [f64; 4] =
                 std::array::from_fn(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / line_frames.max(1.0));
             tracing::info!(
-                "heap pass parts per frame: finding {:.2} ms, looking {:.2} ms, spans {:.2} ms, refreshing {:.2} ms; helpers {}; caches {}",
+                "heap pass parts per frame: finding {:.2} ms, looking {:.2} ms, spans {:.2} ms, refreshing {:.2} ms; helpers {}; caches {}{}",
                 parts[0], parts[1], parts[2], parts[3],
                 ["always", "ON", "OFF"][crate::heappool::MODE.load(Ordering::Relaxed) as usize],
-                ["default", "ON", "OFF"][crate::heappool::CACHES_MODE.load(Ordering::Relaxed) as usize]
+                ["default", "ON", "OFF"][crate::heappool::CACHES_MODE.load(Ordering::Relaxed) as usize],
+                larp_core::ab::line().map(|l| format!("; {l}")).unwrap_or_default()
             );
             if !crate::cardzones::times() && crate::framewaits::chain() {
                 crate::framewaits::report(line_frames.max(1.0));
