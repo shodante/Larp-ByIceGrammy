@@ -21,6 +21,22 @@ struct Pool {
     workers: Vec<Mutex<Sender<Job>>>,
 }
 
+/// `LARP_HEAP_PASS_AB=1`: helpers on for 30 s, off for 30 s, in turn, to
+/// compare both in one run (the log's heap pass line says which).
+pub(crate) fn on_now() -> bool {
+    static AB: OnceLock<bool> = OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    if !*AB.get_or_init(|| std::env::var("LARP_HEAP_PASS_AB").is_ok_and(|v| v.trim() == "1")) {
+        return true;
+    }
+    let on = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 30) % 2 == 0;
+    MODE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+/// For the log: 0 no A/B, 1 helpers on, 2 off (the last pass's).
+pub(crate) static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// The helpers' count, read once.
 pub(crate) fn helpers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
