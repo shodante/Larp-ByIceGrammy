@@ -12,11 +12,17 @@ Todo viene en un solo zip: no hace falta descargar nada más. Necesitas el juego
 | **1.2.3** (la recomendada) | [larp-mejorado-v1.2.3-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.3-IceGrammy-completo.zip) |
 | **1.2.0** | [larp-mejorado-v1.2.0-IceGrammy-completo.zip](https://github.com/shodante/Larp-ByIceGrammy/raw/main/descargas/larp-mejorado-v1.2.0-IceGrammy-completo.zip) |
 
+**La primera vez:**
+
 1. **Descarga** el zip de tu versión (links de arriba). Si GitHub abre la página del archivo, aprieta el botón de descarga (↓) arriba a la derecha.
-2. **Descomprímelo** donde quieras (clic derecho → Extraer todo). Queda una carpeta `Larp`.
+2. **Extráelo** donde quieras (clic derecho → Extraer todo). Queda una carpeta `Larp`.
 3. Abre `Larp` y corre **`configure.cmd`**: te pide la carpeta del juego (la que tiene `game_scarlett_master.exe`).
-4. **Opcional, recomendado:** corre `precompilar-shaders.cmd` una vez y espera a que se cierre solo. Así no hay tirones de shaders al empezar.
+   Es obligatorio: sin este paso, `series-s.cmd` se cierra con el aviso "run configure.cmd first".
+4. **Opcional, recomendado:** corre **`precompilar-shaders.cmd`** y espera a que se cierre solo.
+   Si te lo saltas, la primera partida tiene tirones mientras se arman los shaders.
 5. **Juega** con **`series-s.cmd`**.
+
+**Las siguientes veces:** solo `series-s.cmd`.
 
 ¿Ya tenías otro larp? Descomprime el nuestro en una carpeta nueva. Para seguir con tus partidas guardadas, copia la carpeta `data` de tu larp viejo dentro de la carpeta `Larp` nueva.
 
