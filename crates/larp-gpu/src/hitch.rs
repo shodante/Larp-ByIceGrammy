@@ -26,10 +26,11 @@ pub(crate) struct Extras {
 /// looking at them, building spans, refreshing copies; then passes that
 /// looked at every slot, and views looked at; then, inside the looks (all
 /// threads added up), microseconds making the host slot and finding the
-/// host copy.
-pub static HEAP_PARTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// host copy; then (Ice Grammy) microseconds waiting for a slot's lock another
+/// thread held, and how many such waits.
+pub static HEAP_PARTS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
-fn heap_parts() -> [u64; 8] {
+fn heap_parts() -> [u64; 10] {
     std::array::from_fn(|i| HEAP_PARTS[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -44,7 +45,7 @@ struct Snap {
     faults: u32,
     read_bytes: u64,
     stream_us: u64,
-    parts: [u64; 8],
+    parts: [u64; 10],
     extras: Extras,
 }
 
@@ -147,7 +148,7 @@ impl Recorder {
         let cpu = ms(gained(now.cpu_us, before.cpu_us));
         tracing::info!(
             "hitch: frame took {wall:.0} ms (usual {:.0}); the process used {cpu:.0} ms of processor ({:.1} cores; {:.0} ms of it in the system), \
-             {} page faults, {:.1} MB read from disk, file workers busy {:.0} ms; submitting thread: preparing {:.0} ms, waiting for the card {:.0} ms; heap pass {:.0} ms; {} draws; heap pass parts: finding {:.0} ms, looking {:.0} ms, spans {:.0} ms, refreshing {:.0} ms, {} full passes, {} views (inside the looks: host slots {:.0} ms, finding copies {:.0} ms)",
+             {} page faults, {:.1} MB read from disk, file workers busy {:.0} ms; submitting thread: preparing {:.0} ms, waiting for the card {:.0} ms; heap pass {:.0} ms; {} draws; heap pass parts: finding {:.0} ms, looking {:.0} ms, spans {:.0} ms, refreshing {:.0} ms, {} full passes, {} views (inside the looks: host slots {:.0} ms, finding copies {:.0} ms; lock waits {:.0} ms in {})",
             f64::from(usual) / 1e3,
             cpu / wall,
             ms(gained(now.kernel_us, before.kernel_us)),
@@ -166,6 +167,8 @@ impl Recorder {
             gained(now.parts[5], before.parts[5]),
             ms(gained(now.parts[6], before.parts[6])),
             ms(gained(now.parts[7], before.parts[7])),
+            ms(gained(now.parts[8], before.parts[8])),
+            gained(now.parts[9], before.parts[9]),
         );
     }
 }

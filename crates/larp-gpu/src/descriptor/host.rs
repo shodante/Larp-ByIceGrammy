@@ -1689,8 +1689,21 @@ impl HostHeap {
             return None;
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
+        // Cambio (Ice Grammy): la espera por el candado, cuando otro hilo lo tiene, se suma para el
+        // registro de tirones (crate::hitch::HEAP_PARTS[8] y [9]); sin espera no se mide nada.
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let _made_guard = match stripe.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let t = std::time::Instant::now();
+                let g = stripe.lock().unwrap_or_else(|e| e.into_inner());
+                use std::sync::atomic::Ordering::Relaxed;
+                crate::hitch::HEAP_PARTS[8].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                crate::hitch::HEAP_PARTS[9].fetch_add(1, Relaxed);
+                g
+            }
+        };
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
