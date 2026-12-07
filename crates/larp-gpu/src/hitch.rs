@@ -24,10 +24,12 @@ pub(crate) struct Extras {
 
 /// The heap pass's parts, added up by `draw`: microseconds finding the slots,
 /// looking at them, building spans, refreshing copies; then passes that
-/// looked at every slot, and views looked at.
-pub static HEAP_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// looked at every slot, and views looked at; then, inside the looks (all
+/// threads added up), microseconds making the host slot and finding the
+/// host copy.
+pub static HEAP_PARTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
-fn heap_parts() -> [u64; 6] {
+fn heap_parts() -> [u64; 8] {
     std::array::from_fn(|i| HEAP_PARTS[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -42,7 +44,7 @@ struct Snap {
     faults: u32,
     read_bytes: u64,
     stream_us: u64,
-    parts: [u64; 6],
+    parts: [u64; 8],
     extras: Extras,
 }
 
@@ -145,7 +147,7 @@ impl Recorder {
         let cpu = ms(gained(now.cpu_us, before.cpu_us));
         tracing::info!(
             "hitch: frame took {wall:.0} ms (usual {:.0}); the process used {cpu:.0} ms of processor ({:.1} cores; {:.0} ms of it in the system), \
-             {} page faults, {:.1} MB read from disk, file workers busy {:.0} ms; submitting thread: preparing {:.0} ms, waiting for the card {:.0} ms; heap pass {:.0} ms; {} draws; heap pass parts: finding {:.0} ms, looking {:.0} ms, spans {:.0} ms, refreshing {:.0} ms, {} full passes, {} views",
+             {} page faults, {:.1} MB read from disk, file workers busy {:.0} ms; submitting thread: preparing {:.0} ms, waiting for the card {:.0} ms; heap pass {:.0} ms; {} draws; heap pass parts: finding {:.0} ms, looking {:.0} ms, spans {:.0} ms, refreshing {:.0} ms, {} full passes, {} views (inside the looks: host slots {:.0} ms, finding copies {:.0} ms)",
             f64::from(usual) / 1e3,
             cpu / wall,
             ms(gained(now.kernel_us, before.kernel_us)),
@@ -162,6 +164,8 @@ impl Recorder {
             ms(gained(now.parts[3], before.parts[3])),
             gained(now.parts[4], before.parts[4]),
             gained(now.parts[5], before.parts[5]),
+            ms(gained(now.parts[6], before.parts[6])),
+            ms(gained(now.parts[7], before.parts[7])),
         );
     }
 }
