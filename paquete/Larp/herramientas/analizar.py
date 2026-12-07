@@ -1,6 +1,6 @@
 r"""Informe completo de una partida, en un solo comando (Ice Grammy).
 
-  python analizar.py <carpeta Larp>        por ejemplo: python analizar.py ..\larp-v1.2.1-mejorado\Larp
+  python analizar.py <carpeta Larp>        por ejemplo: python analizar.py ..\Larp
 
 Lee logs\play.log y logs\monitor.csv y dice:
   1. fps en zonas pesadas (mas de 3000 dibujos) con las caches ON y OFF (prueba A/B).
@@ -22,7 +22,7 @@ import tirones  # noqa: E402
 ESC = re.compile(r"\x1b\[[0-9;]*m")
 FPS = re.compile(r"INFO larp_gpu::host: ([\d.]+) fps, ([\d.]+) ms/frame .*?, (\d+) draws/frame")
 MODES = re.compile(r"helpers (ON|OFF|always)(?:; caches (ON|OFF|default))?")
-PARTS = re.compile(r"heap pass parts: finding (\d+) ms, looking (\d+) ms, spans (\d+) ms, refreshing (\d+) ms, (\d+) full passes, (\d+) views(?: \(inside the looks: host slots (\d+) ms, finding copies (\d+) ms\))?")
+PARTS = re.compile(r"heap pass parts: finding (\d+) ms, looking (\d+) ms, spans (\d+) ms, refreshing (\d+) ms, (\d+) full passes, (\d+) views(?: \(inside the looks: host slots (\d+) ms, finding copies (\d+) ms(?:; lock waits (\d+) ms in (\d+))?\))?")
 VRAM = re.compile(r"the card's own memory in use (\d+) of a budget of (\d+), the PC's shared with the card in use (\d+)")
 RAMC = re.compile(r"dstorage RAM cache: over 30 s (\d+) hits .*?(\d+)% hits")
 
@@ -81,13 +81,13 @@ def main(folder):
     print("\n2) tirones")
     tirones.main(log)
     if parts:
-        tot = [sum(p[i] for p in parts) for i in range(8)]
+        tot = [sum(p[i] for p in parts) for i in range(10)]
         print(f"\n   En los {len(parts)} tirones, la pasada de memoria se repartio asi (ms sumados): "
               f"buscar {tot[0]}, mirar {tot[1]}, tramos {tot[2]}, refrescar {tot[3]}; pasadas completas {tot[4]}, vistas {tot[5]}"
-              f"; dentro de mirar (hilos sumados): crear vistas {tot[6]}, buscar copias {tot[7]}")
+              f"; dentro de mirar (hilos sumados): crear vistas {tot[6]}, buscar copias {tot[7]}, esperando candados {tot[8]} ms en {tot[9]} esperas")
         big = sorted(parts, key=lambda p: -sum(p[:4]))[:5]
         for p in big:
-            print(f"   peor: buscar {p[0]}, mirar {p[1]}, tramos {p[2]}, refrescar {p[3]} ms; completas {p[4]}; vistas {p[5]}; crear vistas {p[6]}, buscar copias {p[7]}")
+            print(f"   peor: buscar {p[0]}, mirar {p[1]}, tramos {p[2]}, refrescar {p[3]} ms; completas {p[4]}; vistas {p[5]}; crear vistas {p[6]}, buscar copias {p[7]}, candados {p[8]} ms")
 
     print("\n3) donde se va el frame del juego en zonas muy pesadas (mas de 6000 dibujos; ultimas lineas)")
     if chain:

@@ -20,7 +20,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = '60'; stream_budget = 'default' }
+$opt = @{ frame_rate = 'menu'; stream_budget = 'default' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -30,7 +30,7 @@ if (Test-Path $ini) {
         $opt[$k] = $v
     }
 }
-if ($opt['frame_rate'] -notin '30', '40', '60') {
+if ($opt['frame_rate'] -notin 'menu', '30', '40', '60') {
     throw "${ini}: frame_rate is 30, 40 or 60, not $($opt['frame_rate'])"
 }
 if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
@@ -41,7 +41,8 @@ if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
-$env:LARP_FRAME_RATE = $opt['frame_rate']
+# Cambio (Ice Grammy): sin frame_rate en options.ini, el limite se elige en el menu del juego.
+if ($opt['frame_rate'] -ne 'menu') { $env:LARP_FRAME_RATE = $opt['frame_rate'] }
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
@@ -90,7 +91,7 @@ $env:LARP_KEPT_TRIM = 'reserve'
 $env:LARP_MAIN_CORES = '2'
 # Shaders de la lista: se pausan mientras el juego va a menos de ~28 fps (CPU al maximo); siguen en menus o cuando va holgado. 0 = apagado.
 $env:LARP_PREWARM_IDLE_MS = '36'
-# Carga de datos del juego: guarda en RAM lo ya descomprimido (3 GB; era 4 GB, pero la RAM libre llegaba a 248 MB y bajo 768 MB el emulador deja copias fuera de la tarjeta). 0 = apagado.
+# Carga de datos del juego: guarda en RAM lo ya descomprimido (3 GB, para 24 GB de RAM; con 16 GB usa 1536). 0 = apagado.
 $env:LARP_DSTORAGE_RAM_MB = '3072'
 # Los hilos que cargan datos ceden la CPU a los del juego cuando todo esta ocupado. Para quitarlo, pon un # al inicio.
 $env:LARP_DSTORAGE_PRIORITY = 'below'
