@@ -25,6 +25,8 @@ Todo viene en un solo zip: no hace falta descargar nada más. Necesitas el juego
 
 **Las siguientes veces:** solo `series-s.cmd`.
 
+**¿Juegas con control?** Viene en `auto`: si el control está conectado al abrir el juego, salen sus íconos (Xbox o PlayStation); si no, los del teclado. Para elegirlo fijo, en `Larp\options.ini` cambia `controles = auto` por `controles = mando` o `controles = teclado`.
+
 ¿Ya tenías otro larp? Descomprime el nuestro en una carpeta nueva. Para seguir con tus partidas guardadas, copia la carpeta `data` de tu larp viejo dentro de la carpeta `Larp` nueva.
 
 > **Mejoras hechas por Ice Grammy.** Cada una se midió jugando en la ciudad (la zona más pesada) antes de dejarla:
@@ -83,7 +85,7 @@ El código de nuestras mejoras está en los commits que empiezan con "Ice Grammy
 - Pruebas medidas que quedaron así: caché en RAM prendida (**+1,2 fps**), shaders en segundo plano con pausa cuando el juego va lento (**3,7–4,1 contra 4,9–5,4 tirones por minuto**).
 
 **Comodidad**
-- Menús en español, ventana sin bordes, mouse y teclado sin esperar un control, cámara con mouse directa 1:1.
+- Menús en español, ventana sin bordes, controles a elección (`controles` en options.ini: auto, teclado o mando), cámara con mouse directa 1:1.
 - El límite de fps (30/40/60) se elige en el menú del juego (F10 → Imagen) en vez de quedar fijo.
 
 ## Ajusta según tu PC

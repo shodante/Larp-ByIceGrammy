@@ -20,7 +20,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'menu'; stream_budget = 'default' }
+$opt = @{ frame_rate = 'menu'; stream_budget = 'default'; dlss_preset = 'default'; controles = 'auto' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -33,6 +33,12 @@ if (Test-Path $ini) {
 if ($opt['frame_rate'] -notin 'menu', '30', '40', '60') {
     throw "${ini}: frame_rate is 30, 40 or 60, not $($opt['frame_rate'])"
 }
+if ($opt['controles'] -notin 'auto', 'teclado', 'mando') {
+    throw "${ini}: controles is auto, teclado or mando, not $($opt['controles'])"
+}
+if ($opt['dlss_preset'] -notmatch '^(default|[a-o])$') {
+    throw "${ini}: dlss_preset is default or a letter (as k or m), not $($opt['dlss_preset'])"
+}
 if ($opt['stream_budget'] -notmatch '^(default|auto|[1-9][0-9]{0,6})$') {
     throw "${ini}: stream_budget is default, auto or a number of MB (as 2000), not $($opt['stream_budget'])"
 }
@@ -44,9 +50,18 @@ $env:LARP_DATA_DIR = Join-Path $here 'data'
 # Cambio (Ice Grammy): sin frame_rate en options.ini, el limite se elige en el menu del juego.
 if ($opt['frame_rate'] -ne 'menu') { $env:LARP_FRAME_RATE = $opt['frame_rate'] }
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
+# Preset de DLSS (options.ini dlss_preset): default = M. K es el modelo anterior, mas liviano para la tarjeta.
+if ($opt['dlss_preset'] -ne 'default') { $env:LARP_DLSS_PRESET = $opt['dlss_preset'].ToUpperInvariant() }
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
-$env:LARP_PROMPTS = 'keys'   # iconos de teclado en el juego (era 'auto')
+# Controles (options.ini controles): teclado = mouse y teclado siempre, con iconos de teclas;
+# mando = control (Xbox o PlayStation), con sus iconos; auto = teclado hasta que uses un control,
+# y los iconos del control si esta conectado al abrir el juego.
+switch ($opt['controles']) {
+    'teclado' { $env:LARP_CONTROLS = 'mnk'; $env:LARP_PROMPTS = 'keys' }
+    'mando' { $env:LARP_CONTROLS = 'pad'; $env:LARP_PROMPTS = 'auto' }
+    default { $env:LARP_CONTROLS = 'auto'; $env:LARP_PROMPTS = 'auto' }
+}
 $env:LARP_TRAINER = '1'
 
 # --- Ajustes de Ice Grammy (probados en laptop Ryzen 7 + RTX 4050 6 GB; los 'auto' se adaptan a tu PC) ---
@@ -64,9 +79,7 @@ $env:LARP_PIPELINE_WAIT_MS = '8'
 # en vez de congelar todo el juego 1-3 s. Lo que el juego necesita cuadro a cuadro nunca se salta.
 # Para volver a congelar en vez de saltar, pon un # al inicio de esta linea y de la de arriba.
 $env:LARP_PIPELINE_DROP_MS = '5000'
-# Mouse y teclado siempre (no espera un control).
-$env:LARP_CONTROLS = 'mnk'
-# Camara con mouse directa 1:1, como la de Darner (sin zona muerta ni suavizado).
+# Camara con mouse directa 1:1, como la de Darner (sin zona muerta ni suavizado; solo con mouse).
 # Si se siente rara, pon un # al inicio de estas dos lineas.
 $env:LARP_MOUSE_CAMERA = 'direct'
 $env:LARP_MOUSE_CAMERA_SENS = '0.0015'
