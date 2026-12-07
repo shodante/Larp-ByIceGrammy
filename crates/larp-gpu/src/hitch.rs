@@ -22,6 +22,15 @@ pub(crate) struct Extras {
     pub draws: u64,
 }
 
+/// The heap pass's parts, added up by `draw`: microseconds finding the slots,
+/// looking at them, building spans, refreshing copies; then passes that
+/// looked at every slot, and views looked at.
+pub static HEAP_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn heap_parts() -> [u64; 6] {
+    std::array::from_fn(|i| HEAP_PARTS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 fn stream_us() -> u64 {
     STREAM_BUSY_US.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -33,6 +42,7 @@ struct Snap {
     faults: u32,
     read_bytes: u64,
     stream_us: u64,
+    parts: [u64; 6],
     extras: Extras,
 }
 
@@ -62,6 +72,7 @@ impl Snap {
             faults: memory.PageFaultCount,
             read_bytes: io.ReadTransferCount,
             stream_us: stream_us(),
+            parts: heap_parts(),
             extras,
         }
     }
@@ -134,7 +145,7 @@ impl Recorder {
         let cpu = ms(gained(now.cpu_us, before.cpu_us));
         tracing::info!(
             "hitch: frame took {wall:.0} ms (usual {:.0}); the process used {cpu:.0} ms of processor ({:.1} cores; {:.0} ms of it in the system), \
-             {} page faults, {:.1} MB read from disk, file workers busy {:.0} ms; submitting thread: preparing {:.0} ms, waiting for the card {:.0} ms; heap pass {:.0} ms; {} draws",
+             {} page faults, {:.1} MB read from disk, file workers busy {:.0} ms; submitting thread: preparing {:.0} ms, waiting for the card {:.0} ms; heap pass {:.0} ms; {} draws; heap pass parts: finding {:.0} ms, looking {:.0} ms, spans {:.0} ms, refreshing {:.0} ms, {} full passes, {} views",
             f64::from(usual) / 1e3,
             cpu / wall,
             ms(gained(now.kernel_us, before.kernel_us)),
@@ -145,6 +156,12 @@ impl Recorder {
             ms(gained(now.extras.wait_us, before.extras.wait_us)),
             ms(gained(now.extras.heap_us, before.extras.heap_us)),
             gained(now.extras.draws, before.extras.draws),
+            ms(gained(now.parts[0], before.parts[0])),
+            ms(gained(now.parts[1], before.parts[1])),
+            ms(gained(now.parts[2], before.parts[2])),
+            ms(gained(now.parts[3], before.parts[3])),
+            gained(now.parts[4], before.parts[4]),
+            gained(now.parts[5], before.parts[5]),
         );
     }
 }
