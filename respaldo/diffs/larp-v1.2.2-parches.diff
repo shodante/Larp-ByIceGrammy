@@ -1,0 +1,2786 @@
+diff --git a/apps/larp/Cargo.toml b/apps/larp/Cargo.toml
+index 8c1c2cf..c90109a 100644
+--- a/apps/larp/Cargo.toml
++++ b/apps/larp/Cargo.toml
+@@ -37,6 +37,8 @@ diagnostics = [
+ # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+ # release and diag builds.
+ tracy = ["larp-tracy/tracy"]
++# With sampled call stacks (run as administrator).
++tracy-sampling = ["tracy", "larp-tracy/sampling"]
+ # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
+ # when asked for (`--features aftermath`).
+ aftermath = ["larp-hle/aftermath"]
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index a5fa043..27ebc44 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -17,7 +17,7 @@ anyhow.workspace = true
+ larp-formats.workspace = true
+ larp-pipeline.workspace = true
+ larp-shader.workspace = true
+-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
++windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+ windows = { workspace = true, features = [
+     "Win32_Devices_Display",
+     "Win32_Graphics_Direct3D",
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 073a3f8..24619c4 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -294,7 +294,12 @@ pub(crate) const OWN_HEAP: usize = 5;
+ pub(crate) const PLACED: usize = 6;
+ pub(crate) const PLACED_SMALL: usize = 7;
+ pub(crate) const PLACED_SMALL_SAVED: usize = 8;
+-const COUNTS: usize = 9;
++/// Changes of a mip handle answered from a kept texture (no read, no
++/// detiling, no upload), and those the store had no texture for
++/// (`crate::mips` `Store::find`).
++pub(crate) const KEPT_FOUND: usize = 9;
++pub(crate) const KEPT_MISSED: usize = 10;
++const COUNTS: usize = 11;
+ 
+ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+ 
+@@ -327,7 +332,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+         format!(
+             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+-            mb(crate::texheap::BLOCK),
++            mb(crate::texheap::block()),
+             mb(all.saturating_sub(pooled))
+         )
+     });
+@@ -335,7 +340,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
+          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
+-         placed {} on 4 KiB, {} MB less than at 64 KiB",
++         placed {} on 4 KiB, {} MB less than at 64 KiB; changes answered from a kept texture {}, not found {}",
+         mb(f.target()),
+         mb(f.budget),
+         if f.budget < f.system { " (--card-budget)" } else { "" },
+@@ -350,5 +355,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+         c[PLACED],
+         c[PLACED_SMALL],
+         mb(c[PLACED_SMALL_SAVED]),
++        c[KEPT_FOUND],
++        c[KEPT_MISSED],
+     )
+ }
+diff --git a/crates/larp-gpu/src/cpuline.rs b/crates/larp-gpu/src/cpuline.rs
+new file mode 100644
+index 0000000..a94ba18
+--- /dev/null
++++ b/crates/larp-gpu/src/cpuline.rs
+@@ -0,0 +1,394 @@
++//! Where the processor's time goes, in every build: every [`EVERY`], a line
++//! of the time per frame of the submitting thread's phases (preparing a
++//! submission, waiting for the card to run it, copying back what it wrote;
++//! `crate::host` `submitting`) and of the processor time per frame of the
++//! process's busiest threads (`GetThreadTimes`, each thread's kernel and
++//! user time since the line before), by name where a thread has one, the
++//! submitting thread marked. A frame of `F` ms with a thread near `F` ms
++//! is that thread's limit.
++
++use std::collections::HashMap;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++/// How often the line is said.
++const EVERY: Duration = Duration::from_secs(30);
++
++/// The busiest threads named in the line.
++const SHOWN: usize = 8;
++
++/// Microseconds the submitting thread spent in each phase (0 between
++/// submissions, 1 preparing, 2 waiting for the card, 3 copying back).
++static PHASE_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++/// The thread that last changed the submitting phase.
++static SUBMITTER: AtomicU32 = AtomicU32::new(0);
++
++/// The submitting thread left phase `previous` after `us` microseconds in it.
++pub(crate) fn phase_left(previous: u64, us: u64, thread: u32) {
++    // The first change has no start before it (a stretch of the whole run so far).
++    if us > 60_000_000 {
++        return;
++    }
++    if let Some(total) = PHASE_US.get(previous as usize) {
++        total.fetch_add(us, Relaxed);
++    }
++    SUBMITTER.store(thread, Relaxed);
++}
++
++/// What the line before saw: when, the frame, each phase's total, and each
++/// thread's processor time (100 ns units).
++struct Before {
++    at: Instant,
++    frame: u64,
++    phases: [u64; 4],
++    threads: HashMap<u32, u64>,
++    pipelines: [u64; 3],
++}
++
++static BEFORE: Mutex<Option<Before>> = Mutex::new(None);
++
++/// The process's threads and the processor time of each (100 ns units).
++fn thread_times() -> HashMap<u32, u64> {
++    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
++    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
++        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
++    };
++    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
++    let mut times = HashMap::new();
++    // SAFETY: a snapshot and handles opened and closed here; out structures of ours.
++    unsafe {
++        let pid = GetCurrentProcessId();
++        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++        if snapshot == INVALID_HANDLE_VALUE {
++            return times;
++        }
++        let mut entry: THREADENTRY32 = std::mem::zeroed();
++        entry.dwSize = size_of::<THREADENTRY32>() as u32;
++        let mut more = Thread32First(snapshot, &mut entry) != 0;
++        while more {
++            if entry.th32OwnerProcessID == pid {
++                let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.th32ThreadID);
++                if !handle.is_null() {
++                    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
++                    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
++                    if GetThreadTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0 {
++                        let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
++                        times.insert(entry.th32ThreadID, t(kernel) + t(user));
++                    }
++                    CloseHandle(handle);
++                }
++            }
++            more = Thread32Next(snapshot, &mut entry) != 0;
++        }
++        CloseHandle(snapshot);
++    }
++    times
++}
++
++/// `LARP_DRIVER_BACKGROUND_CPUS=n`: the runtime's "D3D Background Thread"s
++/// (the driver compiling shaders again, 6-10 processors busy at times on
++/// a laptop, the frame from 33 to 45-85 ms meanwhile) are held to the
++/// last `n` logical processors, so the title's threads keep the rest.
++/// Without developer mode the runtime refuses to turn that work off
++/// (`SetBackgroundProcessingMode`, `crate::host`). Each such thread is held
++/// once, found by name every 5 s.
++fn hold_driver_threads() {
++    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
++    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
++        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
++    };
++    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
++    use windows_sys::Win32::System::Threading::{
++        GetCurrentProcessId, OpenThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_LOWEST,
++        THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
++    };
++    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    static HELD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
++    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
++    let cpus = *CPUS.get_or_init(|| {
++        std::env::var("LARP_DRIVER_BACKGROUND_CPUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
++    });
++    if cpus == 0 {
++        return;
++    }
++    {
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
++            return;
++        }
++        *last = Some(Instant::now());
++    }
++    // SAFETY: plain queries; a snapshot and handles opened and closed here.
++    unsafe {
++        let mut info: SYSTEM_INFO = std::mem::zeroed();
++        GetSystemInfo(&mut info);
++        let all = (info.dwNumberOfProcessors as usize).min(usize::BITS as usize);
++        if cpus >= all {
++            return;
++        }
++        let mask: usize = ((1usize << cpus) - 1) << (all - cpus);
++        let pid = GetCurrentProcessId();
++        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++        if snapshot == INVALID_HANDLE_VALUE {
++            return;
++        }
++        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
++        let mut entry: THREADENTRY32 = std::mem::zeroed();
++        entry.dwSize = size_of::<THREADENTRY32>() as u32;
++        let mut more = Thread32First(snapshot, &mut entry) != 0;
++        while more {
++            let id = entry.th32ThreadID;
++            if entry.th32OwnerProcessID == pid
++                && !held.contains(&id)
++                && crate::stall::name_of(id).starts_with("D3D Background Thread")
++            {
++                let handle = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, id);
++                if !handle.is_null() {
++                    if SetThreadAffinityMask(handle, mask) != 0 {
++                        // Lowest priority too (`LARP_DRIVER_BACKGROUND_PRIORITY=0` keeps theirs):
++                        // with every processor busy (10 of 16 in the city), the title's threads,
++                        // whose frame waits on them, run first; the driver's optional
++                        // re-optimizing runs in what is left.
++                        if std::env::var("LARP_DRIVER_BACKGROUND_PRIORITY").map_or(true, |v| v.trim() != "0") {
++                            SetThreadPriority(handle, THREAD_PRIORITY_LOWEST);
++                        }
++                        held.push(id);
++                        if held.len() == 1 {
++                            tracing::info!(
++                                cpus,
++                                mask = format_args!("{mask:#x}"),
++                                "cpu: the driver's background threads held to the last processors at the lowest priority (LARP_DRIVER_BACKGROUND_CPUS)"
++                            );
++                        }
++                    }
++                    CloseHandle(handle);
++                }
++            }
++            more = Thread32Next(snapshot, &mut entry) != 0;
++        }
++        CloseHandle(snapshot);
++    }
++}
++
++/// `LARP_MAIN_CORES=n` (0, the default: off; 1 or 2): the busiest of the
++/// title's threads (the frame's limit: its main thread, 58-73 ms of a
++/// 60 ms frame on a laptop with 9.6 of 16 processors busy) and, with 2, the
++/// submitting thread each get a core of their own, both its hardware
++/// threads: the process's other threads default to the remaining
++/// processors (`SetProcessDefaultCpuSets`), so nothing shares that core's
++/// execution units with them. Thread placement binds nothing on a host
++/// whose cores are alike (`larp_hle` `placement`), so the scheduler put any
++/// of the other busy threads on the other hardware thread of the main
++/// thread's core. The cores taken are the first ones after core 0 (the
++/// system's interrupts) that hold none of the driver's background
++/// processors (`LARP_DRIVER_BACKGROUND_CPUS`). Looked at with each line:
++/// a thread is moved only when another one is clearly busier.
++fn main_cores() -> usize {
++    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *N.get_or_init(|| std::env::var("LARP_MAIN_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0usize).min(2))
++}
++
++/// The CPU sets of the cores [`main_cores`] takes, one list for each, and
++/// those of every other processor; `None` where the host does not say.
++fn core_sets(n: usize) -> Option<(Vec<Vec<u32>>, Vec<u32>)> {
++    use windows_sys::Win32::System::SystemInformation::{CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    // (id, group, logical processor, core)
++    let mut sets: Vec<(u32, u16, u8, u8)> = Vec::new();
++    // SAFETY: a buffer of ours of the length the system asks for; entries read within it.
++    unsafe {
++        let mut len = 0u32;
++        GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, GetCurrentProcess(), 0);
++        if len == 0 {
++            return None;
++        }
++        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
++        if GetSystemCpuSetInformation(buf.as_mut_ptr().cast(), len, &mut len, GetCurrentProcess(), 0) == 0 {
++            return None;
++        }
++        let base = buf.as_ptr().cast::<u8>();
++        let mut at = 0usize;
++        while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= len as usize {
++            let e = &*base.add(at).cast::<SYSTEM_CPU_SET_INFORMATION>();
++            if e.Size == 0 {
++                break;
++            }
++            if e.Type == CpuSetInformation {
++                let c = e.Anonymous.CpuSet;
++                sets.push((c.Id, c.Group, c.LogicalProcessorIndex, c.CoreIndex));
++            }
++            at += e.Size as usize;
++        }
++    }
++    if sets.is_empty() || sets.iter().any(|s| s.1 != 0) {
++        return None;
++    }
++    let logical = sets.len();
++    let driver = std::env::var("LARP_DRIVER_BACKGROUND_CPUS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
++    let driver_first = logical.saturating_sub(driver);
++    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
++    cores.sort_unstable();
++    cores.dedup();
++    let core_of_0 = sets.iter().find(|s| s.2 == 0).map(|s| s.3);
++    let taken: Vec<u8> = cores
++        .into_iter()
++        .filter(|&c| Some(c) != core_of_0)
++        .filter(|&c| sets.iter().filter(|s| s.3 == c).all(|s| (s.2 as usize) < driver_first))
++        .take(n)
++        .collect();
++    // Leave at least half the processors to everything else.
++    if taken.len() < n || logical < 8 {
++        return None;
++    }
++    let of = |c: u8| sets.iter().filter(|s| s.3 == c).map(|s| s.0).collect::<Vec<_>>();
++    let rest = sets.iter().filter(|s| !taken.contains(&s.3)).map(|s| s.0).collect();
++    Some((taken.into_iter().map(of).collect(), rest))
++}
++
++/// Gives the title's busiest thread (and, with 2, the submitting thread)
++/// a core of its own ([`main_cores`]); `busy`: each thread's processor time
++/// since the line before, busiest first; `frame_ms`: the frames' time
++/// since then. The busiest thread is chosen again only while frames take
++/// longer than [`SLOW_FRAME_MS`]: at a menu or a pause, frames at the
++/// title's 30 fps, another thread was busier by 2 ms and took the core,
++/// and the main thread was without it for up to a line into play again.
++fn place_main(busy: &[(u32, u64)], submitter: u32, frame_ms: f64) {
++    use windows_sys::Win32::Foundation::CloseHandle;
++    use windows_sys::Win32::System::Threading::{
++        GetCurrentProcess, OpenThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets, THREAD_QUERY_LIMITED_INFORMATION,
++        THREAD_SET_LIMITED_INFORMATION,
++    };
++    let n = main_cores();
++    if n == 0 {
++        return;
++    }
++    static SETS: std::sync::OnceLock<Option<(Vec<Vec<u32>>, Vec<u32>)>> = std::sync::OnceLock::new();
++    let Some((cores, rest)) = SETS.get_or_init(|| {
++        let sets = core_sets(n);
++        match &sets {
++            // SAFETY: a list of ours of CPU set ids the system gave.
++            Some((_, rest)) if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), rest.as_ptr(), rest.len() as u32) } != 0 => {
++                tracing::info!(cores = n, "cpu: the process's threads default to the processors outside the cores kept for the frame's threads (LARP_MAIN_CORES)");
++                sets
++            }
++            _ => {
++                tracing::warn!("cpu: no core could be kept for the frame's threads (LARP_MAIN_CORES); nothing is placed");
++                None
++            }
++        }
++    }) else {
++        return;
++    };
++    let _ = rest;
++    // The thread on each kept core, and its time when it was put there.
++    static ON: Mutex<[u32; 2]> = Mutex::new([0; 2]);
++    let mut on = ON.lock().unwrap_or_else(|e| e.into_inner());
++    let time = |id: u32| busy.iter().find(|b| b.0 == id).map_or(0, |b| b.1);
++    // The title's busiest thread: no name of its own, not the submitter.
++    let hot = busy.iter().find(|&&(id, _)| id != submitter && crate::stall::name_of(id).is_empty()).map(|b| b.0);
++    let mut wanted = *on;
++    if let Some(hot) = hot
++        && hot != on[0]
++        && (on[0] == 0 || frame_ms > SLOW_FRAME_MS)
++        && (on[0] == 0 || time(hot) > time(on[0]) + time(on[0]) / 4)
++    {
++        wanted[0] = hot;
++    }
++    if n > 1 && submitter != 0 && submitter != wanted[0] {
++        wanted[1] = submitter;
++    }
++    for k in 0..n.min(cores.len()) {
++        if wanted[k] == on[k] {
++            continue;
++        }
++        // SAFETY: handles opened and closed here; lists of ours.
++        unsafe {
++            if on[k] != 0 {
++                let old = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, on[k]);
++                if !old.is_null() {
++                    SetThreadSelectedCpuSets(old, std::ptr::null(), 0);
++                    CloseHandle(old);
++                }
++            }
++            let new = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, wanted[k]);
++            if !new.is_null() {
++                if SetThreadSelectedCpuSets(new, cores[k].as_ptr(), cores[k].len() as u32) != 0 {
++                    tracing::info!(
++                        thread = wanted[k],
++                        which = if k == 0 { "the title's busiest" } else { "the submitting one" },
++                        sets = ?cores[k],
++                        "cpu: a thread has a core of its own (LARP_MAIN_CORES)"
++                    );
++                    on[k] = wanted[k];
++                }
++                CloseHandle(new);
++            }
++        }
++    }
++}
++
++/// Frames longer than this (ms) are play with the processor the limit
++/// ([`place_main`]); the title's own frames are 33.3 ms.
++const SLOW_FRAME_MS: f64 = 36.0;
++
++/// Once a second (the frame line's): says the line every [`EVERY`].
++pub(crate) fn second() {
++    hold_driver_threads();
++    let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
++    let now = Instant::now();
++    if before.as_ref().is_some_and(|b| now.duration_since(b.at) < EVERY) {
++        return;
++    }
++    let frame = crate::frame::current();
++    let phases = PHASE_US.each_ref().map(|p| p.load(Relaxed));
++    let threads = thread_times();
++    let pipelines = crate::pipeline::made_counts();
++    if let Some(b) = before.as_ref() {
++        let frames = frame.saturating_sub(b.frame);
++        if frames > 0 {
++            let per = |us: u64| us as f64 / 1000.0 / frames as f64;
++            let wall_ms = now.duration_since(b.at).as_secs_f64() * 1000.0;
++            let submitter = SUBMITTER.load(Relaxed);
++            let mut busy: Vec<(u32, u64)> = threads
++                .iter()
++                .map(|(&id, &t)| (id, t.saturating_sub(b.threads.get(&id).copied().unwrap_or(0))))
++                .filter(|&(_, d)| d > 0)
++                .collect();
++            let all: u64 = busy.iter().map(|&(_, d)| d).sum();
++            busy.sort_by_key(|&(_, d)| std::cmp::Reverse(d));
++            let shown: Vec<String> = busy
++                .iter()
++                .take(SHOWN)
++                .map(|&(id, d)| {
++                    let name = crate::stall::name_of(id);
++                    let mark = if id == submitter { " (submitting)" } else { "" };
++                    let name = if name.is_empty() { "title".to_owned() } else { name };
++                    format!("{name} {id}{mark} {:.1}", per(d / 10))
++                })
++                .collect();
++            place_main(&busy, submitter, wall_ms / frames as f64);
++            let submitter_cpu = busy.iter().find(|&&(id, _)| id == submitter).map_or(0.0, |&(_, d)| per(d / 10));
++            tracing::info!(
++                "cpu: over {:.0} s, {frames} frames of {:.1} ms: the process {:.1} ms of processor a frame ({:.1} \
++                 processors busy); the submitting thread {submitter}: processor {submitter_cpu:.1} ms a frame, \
++                 preparing {:.1} ms, waiting for the card {:.1} ms, copying back {:.1} ms, between submissions {:.1} \
++                 ms; pipelines: {} compiled, {} from their blobs, {} made while a title thread waited; busiest                  threads, ms of processor a frame: {}",
++                wall_ms / 1000.0,
++                wall_ms / frames as f64,
++                per(all / 10),
++                all as f64 / 10_000.0 / wall_ms,
++                per(phases[1].saturating_sub(b.phases[1])),
++                per(phases[2].saturating_sub(b.phases[2])),
++                per(phases[3].saturating_sub(b.phases[3])),
++                per(phases[0].saturating_sub(b.phases[0])),
++                pipelines[0].saturating_sub(b.pipelines[0]),
++                pipelines[1].saturating_sub(b.pipelines[1]),
++                pipelines[2].saturating_sub(b.pipelines[2]),
++                shown.join(", ")
++            );
++        }
++    }
++    *before = Some(Before { at: now, frame, phases, threads, pipelines });
++}
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index ff53cb9..e9a36cf 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -2641,6 +2641,9 @@ fn parse_copy_memo(raw: Option<&str>) -> bool {
+ /// Whether opt-in per-list thread-local buffer copy memoization (`find_in_list`)
+ /// is enabled (`LARP_COPY_MEMO`, default off / `0`; `1`/`on`/`true`/`yes` enables).
+ pub(crate) fn copy_memo() -> bool {
++    if let Some(on) = crate::heappool::caches_ab() {
++        return on;
++    }
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| {
+         let on = parse_copy_memo(std::env::var("LARP_COPY_MEMO").ok().as_deref());
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e189f44..34bb40f 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -757,12 +757,15 @@ struct Scratch {
+     words: Vec<u32>,
+     starts: Vec<Placed>,
+     selected: Vec<u32>,
++    /// [`State::stage_lists`]: a table's entries read as views of bytes
++    /// by their place (Ice Grammy's laptop: was a new Vec per table per bind).
++    viewed: Vec<(u32, ResourceType)>,
+ }
+ 
+ impl Scratch {
+     fn clear(&mut self) {
+         use crate::host::Reuse;
+-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
++        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed } = self;
+         values.reuse();
+         made.reuse();
+         addresses.reuse();
+@@ -771,6 +774,7 @@ impl Scratch {
+         words.reuse();
+         starts.reuse();
+         selected.reuse();
++        viewed.reuse();
+     }
+ }
+ 
+@@ -1632,6 +1636,9 @@ pub(crate) fn input_report(frames: f64) {
+ /// index ([`State::heap_buffers`]), and the microseconds they took.
+ pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
++/// Ice Grammy's laptop: the heap pass's microseconds by part: finding the slots,
++/// looking at them, gathering the spans, refreshing the copies.
++pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+ /// Buffer views the pass looked at, and the host copies it refreshed.
+ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ /// Of the views looked at, by what named them: the slot was written; a
+@@ -1770,6 +1777,23 @@ impl Picks {
+     }
+ }
+ 
++/// Ice Grammy's laptop: one slot's look of the heap pass (`State::heap_buffers`),
++/// on any thread: its host slot made from the title's record, and the host
++/// copy its buffer view reads. `heap`: the address of the views' heap, alive
++/// while the pass waits for the looks.
++#[cfg(not(feature = "diagnostics"))]
++fn look_slot(&index: &u32, heap: usize) -> Option<Picked> {
++    // SAFETY: the pass that gave the address waits for every look.
++    let heap = unsafe { &*(heap as *const crate::descriptor::Heap) };
++    let host = heap.host()?;
++    let handle = heap.handle(index)?;
++    let view = host.mirror(index, handle, true)?;
++    crate::descriptor::host::buffer_copy_watched(&view).map(|(found, watch)| {
++        let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
++        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
++    })
++}
++
+ /// `ranges` in order, those that meet joined.
+ fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+     ranges.sort_unstable();
+@@ -3636,6 +3660,36 @@ impl State {
+         // it is named below.
+         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
++        let t_found = started.elapsed();
++        // Ice Grammy's laptop: many views looked at by helper threads too
++        // (`crate::heappool`); each look stands alone, the pass's own
++        // records are kept here in order.
++        #[cfg(not(feature = "diagnostics"))]
++        let looked: Option<Vec<Option<Picked>>> =
++            if slots.len() >= 64 && crate::heappool::on_now() {
++                crate::heappool::map(&slots, look_slot, std::ptr::from_ref(heap) as usize)
++            } else {
++                None
++            };
++        #[cfg(feature = "diagnostics")]
++        let looked: Option<Vec<Option<Picked>>> = None;
++        if let Some(looked) = looked {
++            for (n, (&index, now)) in slots.iter().zip(looked).enumerate() {
++                let _ = picks.take(index);
++                if alive
++                    && n % 64 == 63
++                    && let Some(why) = crate::descriptor::host::device_removed()
++                {
++                    alive = false;
++                    GONE.store(true, Ordering::Relaxed);
++                    tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made (with helpers)");
++                    crate::host::log_removal_context();
++                }
++                if let Some(now) = now {
++                    picks.put(index, now);
++                }
++            }
++        } else {
+         for (n, &index) in slots.iter().enumerate() {
+             let _before = picks.take(index);
+             // For a slot of the sweep's share: whether the title wrote it
+@@ -3724,6 +3778,8 @@ impl State {
+                 picks.put(index, now);
+             }
+         }
++        }
++        let t_looked = started.elapsed();
+         // Per host copy, the span its picked views cover ([`Picks`]' own).
+         let views = picks.views;
+         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
+@@ -3740,6 +3796,7 @@ impl State {
+         // the garbage ended runs (the card stopped answering 14-90 frames
+         // into the opening cutscene; with every frame it ran on). The pass
+         // costs some 30 ms a frame this way.
++        let t_spans = started.elapsed();
+         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
+         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+         let whole = whole.get_or_insert_with(Default::default);
+@@ -3759,6 +3816,15 @@ impl State {
+             }
+             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+         }
++        let t_end = started.elapsed();
++        for (part, d) in HEAP_PASS_PARTS.iter().zip([t_found, t_looked - t_found, t_spans - t_looked, t_end - t_spans]) {
++            part.fetch_add(d.as_micros() as u64, Ordering::Relaxed);
++        }
++        for (part, d) in crate::hitch::HEAP_PARTS.iter().zip([t_found, t_looked - t_found, t_spans - t_looked, t_end - t_spans]) {
++            part.fetch_add(d.as_micros() as u64, Ordering::Relaxed);
++        }
++        crate::hitch::HEAP_PARTS[4].fetch_add(u64::from(all), Ordering::Relaxed);
++        crate::hitch::HEAP_PARTS[5].fetch_add(slots.len() as u64, Ordering::Relaxed);
+         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+@@ -5087,20 +5153,21 @@ impl State {
+             } else {
+                 half_twins(heap, &self.live, table, &table_plan.half_dwords)
+             };
++            let mut viewed = std::mem::take(&mut self.scratch.viewed);
+             let built = self.built_ref(compute, at);
+             let len = built.words.len();
+             // The entries named by their bytes' place that the stage reads
+             // and whose word its program takes as a slot alone
+             // (`slot_views`): each with the class the layout names it as.
+-            let viewed: Vec<(u32, ResourceType)> = built
++            viewed.clear();
++            viewed.extend(built
+                 .bytes
+                 .iter()
+                 .filter(|&&k| {
+                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                     (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                 })
+-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+-                .collect();
++                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))));
+             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
+             } else {
+@@ -5139,14 +5206,18 @@ impl State {
+                 if table_plan.every_slot {
+                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
+                 }
+-                for (k, kind) in viewed {
+-                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
++                for &(k, kind) in &viewed {
++                    let Some(word) = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind) else {
++                        self.scratch.viewed = viewed;
++                        return None;
++                    };
+                     if let Some(w) = words.get_mut(start + k as usize) {
+                         *w = word;
+                     }
+                 }
+                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+             }
++            self.scratch.viewed = viewed;
+             // Diagnostics: the constant views in the heap view this stage
+             // reads past their size (`crate::constcheck::read_past`).
+             #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/framewaits.rs b/crates/larp-gpu/src/framewaits.rs
+index 66b4bdc..3a8a851 100644
+--- a/crates/larp-gpu/src/framewaits.rs
++++ b/crates/larp-gpu/src/framewaits.rs
+@@ -87,6 +87,16 @@ static AFTER_PRESENT: [[AtomicU64; SLICES]; 2] = [const { [const { AtomicU64::ne
+ static PRESENT_AT: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Nanoseconds since the first look at the clock here.
++/// Ice Grammy's laptop: whether the title's frame chain is measured: with
++/// `LARP_CARD_TIMES`, or alone with `LARP_FRAME_CHAIN=1` (no timestamps on
++/// the card; the report then follows the heap pass line, every 5 s).
++pub(crate) fn chain() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        crate::cardzones::times() || std::env::var("LARP_FRAME_CHAIN").is_ok_and(|v| v.trim() == "1")
++    })
++}
++
+ fn now() -> u64 {
+     static FIRST: OnceLock<Instant> = OnceLock::new();
+     FIRST.get_or_init(Instant::now).elapsed().as_nanos() as u64
+@@ -94,7 +104,7 @@ fn now() -> u64 {
+ 
+ /// `what` happens now.
+ pub(crate) fn happened(what: Then) {
+-    if !crate::cardzones::times() {
++    if !chain() {
+         return;
+     }
+     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
+@@ -122,7 +132,7 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
+ /// The title made the call `what` on this thread: timed until what this
+ /// returns is dropped.
+ pub(crate) fn call(what: Call) -> Timed {
+-    if !crate::cardzones::times() || INSIDE.replace(true) {
++    if !chain() || INSIDE.replace(true) {
+         return Timed(None);
+     }
+     match what {
+@@ -147,7 +157,7 @@ impl Drop for Timed {
+ 
+ /// A wait for a frame event slept `us` microseconds.
+ pub(crate) fn slept(us: u64) {
+-    if us > 0 && crate::cardzones::times() {
++    if us > 0 && chain() {
+         SLEPT[0].fetch_add(1, Relaxed);
+         SLEPT[1].fetch_add(us, Relaxed);
+     }
+@@ -171,7 +181,7 @@ const PENDING_MOST: usize = 4096;
+ 
+ /// The title called a queue's `Signal` of `fence` to `value`.
+ pub(crate) fn signalled(fence: usize, value: u64) {
+-    if !crate::cardzones::times() {
++    if !chain() {
+         return;
+     }
+     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+@@ -184,7 +194,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
+ /// `fence` has taken `value`: the title's signals of it up to there have
+ /// what they asked for.
+ pub(crate) fn reached(fence: usize, value: u64) {
+-    if !crate::cardzones::times() {
++    if !chain() {
+         return;
+     }
+     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+@@ -248,7 +258,7 @@ thread_local! {
+ /// The title called `Sleep(ms)` from `at` (the return address's offset in
+ /// its image; 0: from below it), and `sleep` makes the call.
+ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+-    if !crate::cardzones::times() {
++    if !chain() {
+         return sleep();
+     }
+     let key = at + 1;
+diff --git a/crates/larp-gpu/src/heappool.rs b/crates/larp-gpu/src/heappool.rs
+new file mode 100644
+index 0000000..7ced838
+--- /dev/null
++++ b/crates/larp-gpu/src/heappool.rs
+@@ -0,0 +1,151 @@
++//! Ice Grammy's laptop: a few long-lived helper threads for the heap pass's look
++//! at the buffer views shaders pick by index (`draw::State::heap_buffers`).
++//!
++//! In the city the pass looked at 1,000-1,700 views a frame, one by one on
++//! the recording thread that ran it, for 15-30 ms of a 55 ms frame. Each look
++//! (make the host slot from the title's record, find the view's host copy)
++//! stands alone, so the views are split among the helpers and the recording
++//! thread, which waits for all of them.
++//!
++//! `LARP_HEAP_PASS_THREADS`: helpers besides the recording thread (default 3;
++//! 0 = off, the views looked at one by one as before).
++
++#![cfg_attr(feature = "diagnostics", allow(dead_code))]
++
++use std::sync::mpsc::{Receiver, Sender, channel};
++use std::sync::{Mutex, OnceLock};
++
++type Job = Box<dyn FnOnce() + Send + 'static>;
++
++struct Pool {
++    workers: Vec<Mutex<Sender<Job>>>,
++}
++
++/// `LARP_HEAP_PASS_AB=1`: helpers on for 30 s, off for 30 s, in turn, to
++/// compare both in one run (the log's heap pass line says which).
++pub(crate) fn on_now() -> bool {
++    static AB: OnceLock<bool> = OnceLock::new();
++    static START: OnceLock<std::time::Instant> = OnceLock::new();
++    if !*AB.get_or_init(|| std::env::var("LARP_HEAP_PASS_AB").is_ok_and(|v| v.trim() == "1")) {
++        return true;
++    }
++    let on = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 30) % 2 == 0;
++    MODE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
++    on
++}
++
++/// Ice Grammy's laptop: `LARP_CACHES_AB=1`: the opt-in lookup caches
++/// (`LARP_COPY_MEMO`, `LARP_TEXTURE_AT_CACHE`) on for 30 s, off for 30 s, in
++/// turn, to compare both in one run (the heap pass line says which). `None`
++/// without it: each cache then goes by its own switch. Both caches check what
++/// they hold before using it, so turning them on and off mid-run is safe.
++pub(crate) fn caches_ab() -> Option<bool> {
++    static AB: OnceLock<bool> = OnceLock::new();
++    static START: OnceLock<std::time::Instant> = OnceLock::new();
++    if !*AB.get_or_init(|| {
++        let on = std::env::var("LARP_CACHES_AB").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("LARP_CACHES_AB=1: lookup caches (copy memo, texture_at) on and off every 30 s");
++        }
++        on
++    }) {
++        return None;
++    }
++    let on = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 30) % 2 == 0;
++    CACHES_MODE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
++    Some(on)
++}
++
++/// For the log: 0 no caches A/B, 1 caches on, 2 off (the last asked).
++pub(crate) static CACHES_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++
++/// For the log: 0 no A/B, 1 helpers on, 2 off (the last pass's).
++pub(crate) static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++
++/// The helpers' count, read once.
++pub(crate) fn helpers() -> usize {
++    static N: OnceLock<usize> = OnceLock::new();
++    *N.get_or_init(|| {
++        let n = std::env::var("LARP_HEAP_PASS_THREADS")
++            .ok()
++            .and_then(|v| v.trim().parse::<usize>().ok())
++            .unwrap_or(3)
++            .min(8);
++        tracing::info!(helpers = n, "heap pass: buffer views looked at by the recording thread and helpers (LARP_HEAP_PASS_THREADS)");
++        n
++    })
++}
++
++fn pool() -> Option<&'static Pool> {
++    static POOL: OnceLock<Option<Pool>> = OnceLock::new();
++    POOL.get_or_init(|| {
++        let n = helpers();
++        if n == 0 {
++            return None;
++        }
++        let mut workers = Vec::with_capacity(n);
++        for k in 0..n {
++            let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
++            std::thread::Builder::new()
++                .name(format!("larp-heap-pass-{k}"))
++                .spawn(move || {
++                    while let Ok(job) = rx.recv() {
++                        job();
++                    }
++                })
++                .ok()?;
++            workers.push(Mutex::new(tx));
++        }
++        Some(Pool { workers })
++    })
++    .as_ref()
++}
++
++/// Runs `look` over `items` split in parts, one part on this thread and the
++/// others on the helpers, and gives the results in the order of `items`.
++/// `None` without helpers (or if a helper is gone): the caller looks itself.
++///
++/// `look` must not hold borrows: what it needs it carries in (the views'
++/// heap as an address the pass keeps alive until this returns).
++pub(crate) fn map<T, R>(items: &[T], look: fn(&T, usize) -> R, ctx: usize) -> Option<Vec<R>>
++where
++    T: Clone + Send + 'static,
++    R: Send + 'static,
++{
++    let pool = pool()?;
++    let parts = pool.workers.len() + 1;
++    let size = items.len().div_ceil(parts).max(1);
++    let chunks: Vec<&[T]> = items.chunks(size).collect();
++    let (done_tx, done_rx) = channel::<(usize, Vec<R>)>();
++    let mut sent = 0;
++    for (k, chunk) in chunks.iter().enumerate().skip(1) {
++        let worker = &pool.workers[(k - 1) % pool.workers.len()];
++        let part: Vec<T> = chunk.to_vec();
++        let tx = done_tx.clone();
++        let job: Job = Box::new(move || {
++            let out: Vec<R> = part.iter().map(|t| look(t, ctx)).collect();
++            let _ = tx.send((k, out));
++        });
++        if worker.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
++            // A helper is gone: the parts sent are waited for below, the
++            // rest looked at here.
++            break;
++        }
++        sent += 1;
++    }
++    drop(done_tx);
++    let mut results: Vec<Option<Vec<R>>> = (0..chunks.len()).map(|_| None).collect();
++    results[0] = Some(chunks[0].iter().map(|t| look(t, ctx)).collect());
++    for _ in 0..sent {
++        let (k, out) = done_rx.recv().ok()?;
++        results[k] = Some(out);
++    }
++    let mut all = Vec::with_capacity(items.len());
++    for (k, r) in results.into_iter().enumerate() {
++        match r {
++            Some(r) => all.extend(r),
++            None => all.extend(chunks[k].iter().map(|t| look(t, ctx))),
++        }
++    }
++    Some(all)
++}
+diff --git a/crates/larp-gpu/src/hitch.rs b/crates/larp-gpu/src/hitch.rs
+new file mode 100644
+index 0000000..41fcea3
+--- /dev/null
++++ b/crates/larp-gpu/src/hitch.rs
+@@ -0,0 +1,167 @@
++//! Ice Grammy's laptop: a record of each frame that took far longer than usual,
++//! with what the process did in that time, so a hitch can be told apart by
++//! its cause: the processor busy (heap pass, drawing), the processor idle
++//! (waiting: the card, the disk, a lock), memory faults, or disk reads.
++//!
++//! One line a hitch, at info level, "hitch: ...", at most 40 in 10 seconds
++//! (the rest are counted). `LARP_HITCH_LOG=0` turns it off.
++
++use std::time::{Duration, Instant};
++
++/// Microseconds the title's file-reading workers have spent on requests
++/// (read, inflate, decode), added by `larp-hle`'s dstorage.
++pub static STREAM_BUSY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Counters the meter keeps (cumulative or reset every second: a counter
++/// found lower than before is taken as reset).
++#[derive(Clone, Copy, Default)]
++pub(crate) struct Extras {
++    pub heap_us: u64,
++    pub wait_us: u64,
++    pub prep_us: u64,
++    pub draws: u64,
++}
++
++/// The heap pass's parts, added up by `draw`: microseconds finding the slots,
++/// looking at them, building spans, refreshing copies; then passes that
++/// looked at every slot, and views looked at.
++pub static HEAP_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
++
++fn heap_parts() -> [u64; 6] {
++    std::array::from_fn(|i| HEAP_PARTS[i].load(std::sync::atomic::Ordering::Relaxed))
++}
++
++fn stream_us() -> u64 {
++    STREAM_BUSY_US.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++#[derive(Clone, Copy, Default)]
++struct Snap {
++    cpu_us: u64,
++    kernel_us: u64,
++    faults: u32,
++    read_bytes: u64,
++    stream_us: u64,
++    parts: [u64; 6],
++    extras: Extras,
++}
++
++fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
++    (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10
++}
++
++impl Snap {
++    fn take(extras: Extras) -> Snap {
++        use windows_sys::Win32::Foundation::FILETIME;
++        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
++        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS};
++        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
++        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
++        let mut memory = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
++        // SAFETY: zeroed plain structures, sized, filled for our own process.
++        let mut io: IO_COUNTERS = unsafe { std::mem::zeroed() };
++        unsafe {
++            let me = GetCurrentProcess();
++            GetProcessTimes(me, &mut created, &mut exited, &mut kernel, &mut user);
++            K32GetProcessMemoryInfo(me, &mut memory, memory.cb);
++            GetProcessIoCounters(me, &mut io);
++        }
++        Snap {
++            cpu_us: micros(user) + micros(kernel),
++            kernel_us: micros(kernel),
++            faults: memory.PageFaultCount,
++            read_bytes: io.ReadTransferCount,
++            stream_us: stream_us(),
++            parts: heap_parts(),
++            extras,
++        }
++    }
++}
++
++/// What a counter gained since `before`, taking a lower value as a reset.
++fn gained(now: u64, before: u64) -> u64 {
++    if now >= before { now - before } else { now }
++}
++
++pub(crate) struct Recorder {
++    on: bool,
++    recent: [u32; 64],
++    filled: usize,
++    next: usize,
++    last: Option<Snap>,
++    window: Instant,
++    said: u32,
++    held_back: u32,
++}
++
++impl Recorder {
++    pub(crate) fn new() -> Recorder {
++        let on = std::env::var("LARP_HITCH_LOG").map_or(true, |v| v.trim() != "0");
++        if on {
++            tracing::info!("hitch log: one line for each frame much longer than usual (LARP_HITCH_LOG=0 turns it off)");
++        }
++        Recorder { on, recent: [0; 64], filled: 0, next: 0, last: None, window: Instant::now(), said: 0, held_back: 0 }
++    }
++
++    /// A frame presented `interval_us` after the one before.
++    pub(crate) fn frame(&mut self, interval_us: Option<u32>, extras: Extras) {
++        if !self.on {
++            return;
++        }
++        let snap = Snap::take(extras);
++        let before = self.last.replace(snap);
++        let (Some(interval), Some(before)) = (interval_us, before) else {
++            return;
++        };
++        if self.filled >= 32 {
++            let mut sorted = self.recent;
++            let sorted = &mut sorted[..self.filled];
++            sorted.sort_unstable();
++            let usual = sorted[sorted.len() / 2];
++            let limit = (usual + usual / 2 + usual / 10).max(usual + 25_000);
++            if interval > limit {
++                self.say(interval, usual, &before, &snap);
++            }
++        }
++        self.recent[self.next] = interval;
++        self.next = (self.next + 1) % self.recent.len();
++        self.filled = (self.filled + 1).min(self.recent.len());
++    }
++
++    fn say(&mut self, interval: u32, usual: u32, before: &Snap, now: &Snap) {
++        if self.window.elapsed() >= Duration::from_secs(10) {
++            if self.held_back > 0 {
++                tracing::info!("hitch: {} more in the last 10 s, not said", self.held_back);
++            }
++            (self.window, self.said, self.held_back) = (Instant::now(), 0, 0);
++        }
++        if self.said >= 40 {
++            self.held_back += 1;
++            return;
++        }
++        self.said += 1;
++        let ms = |us: u64| us as f64 / 1e3;
++        let wall = f64::from(interval) / 1e3;
++        let cpu = ms(gained(now.cpu_us, before.cpu_us));
++        tracing::info!(
++            "hitch: frame took {wall:.0} ms (usual {:.0}); the process used {cpu:.0} ms of processor ({:.1} cores; {:.0} ms of it in the system), \
++             {} page faults, {:.1} MB read from disk, file workers busy {:.0} ms; submitting thread: preparing {:.0} ms, waiting for the card {:.0} ms; heap pass {:.0} ms; {} draws; heap pass parts: finding {:.0} ms, looking {:.0} ms, spans {:.0} ms, refreshing {:.0} ms, {} full passes, {} views",
++            f64::from(usual) / 1e3,
++            cpu / wall,
++            ms(gained(now.kernel_us, before.kernel_us)),
++            now.faults.wrapping_sub(before.faults),
++            gained(now.read_bytes, before.read_bytes) as f64 / 1e6,
++            ms(gained(now.stream_us, before.stream_us)),
++            ms(gained(now.extras.prep_us, before.extras.prep_us)),
++            ms(gained(now.extras.wait_us, before.extras.wait_us)),
++            ms(gained(now.extras.heap_us, before.extras.heap_us)),
++            gained(now.extras.draws, before.extras.draws),
++            ms(gained(now.parts[0], before.parts[0])),
++            ms(gained(now.parts[1], before.parts[1])),
++            ms(gained(now.parts[2], before.parts[2])),
++            ms(gained(now.parts[3], before.parts[3])),
++            gained(now.parts[4], before.parts[4]),
++            gained(now.parts[5], before.parts[5]),
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index a3a08b0..96b09e2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -1322,8 +1322,14 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
+ static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+ 
+ fn submitting(phase: u64, lists: usize) {
++    let now = now_us();
++    crate::cpuline::phase_left(
++        SUBMITTING[0].load(Ordering::Relaxed),
++        now.saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)),
++        thread_id(),
++    );
+     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
+-    SUBMITTING[2].store(now_us(), Ordering::Relaxed);
++    SUBMITTING[2].store(now, Ordering::Relaxed);
+     SUBMITTING[0].store(phase, Ordering::Relaxed);
+ }
+ 
+@@ -2137,6 +2143,23 @@ fn create() -> windows::core::Result<Host> {
+         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
+         // moment they stopped (one run), but whether
+         // the card is slower with the shaders it then keeps is not known.
++        // `LARP_DRIVER_BACKGROUND=off` stops it, for a host whose processor
++        // is the frame's limit (a laptop: 6-10 processors busy with it, the
++        // frame from 35 to 55-63 ms while they ran, in one run).
++        if std::env::var("LARP_DRIVER_BACKGROUND").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off")) {
++            let stopped = device.cast::<ID3D12Device6>().and_then(|d6| {
++                d6.SetBackgroundProcessingMode(
++                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
++                    D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS,
++                    None,
++                    None,
++                )
++            });
++            match stopped {
++                Ok(()) => tracing::info!("host device: the driver's background shader work is off (LARP_DRIVER_BACKGROUND=off)"),
++                Err(e) => tracing::warn!(error = %e, "host device: the driver's background work could not be turned off"),
++            }
++        }
+         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
+         // cross-lane code stays in 32-lane halves translated for waves of 32
+         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+@@ -2328,7 +2351,8 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+ }
+ 
+ /// Places of a list's `held_lately`.
+-const HELD_LATELY: usize = 8;
++// Ice Grammy's laptop: 32 places (was 8), so fewer holds take the lock.
++const HELD_LATELY: usize = 32;
+ 
+ /// A host command list, recorded from allocators of the threads that open
+ /// it (`crate::allocators`).
+@@ -13199,6 +13223,8 @@ struct Meter {
+     /// ([`Meter::intervals_line`]).
+     presented: Option<std::time::Instant>,
+     intervals: Vec<u32>,
++    /// Ice Grammy's laptop: the record of frames far longer than usual.
++    hitch: crate::hitch::Recorder,
+     /// The caption the window had, once read.
+     caption: Option<Vec<u16>>,
+     plots: Plots,
+@@ -13215,6 +13241,7 @@ impl Meter {
+             logged: now,
+             presented: None,
+             intervals: Vec::new(),
++            hitch: crate::hitch::Recorder::new(),
+             caption: None,
+             plots: Plots::new(),
+         }
+@@ -13256,9 +13283,19 @@ impl Meter {
+     /// Counts a presented frame.
+     fn frame(&mut self, hwnd: HWND) {
+         let now = std::time::Instant::now();
+-        if let Some(before) = self.presented.replace(now) {
+-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+-        }
++        let interval = self.presented.replace(now).map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
++        if let Some(interval) = interval {
++            self.intervals.push(interval);
++        }
++        self.hitch.frame(
++            interval,
++            crate::hitch::Extras {
++                heap_us: crate::draw::HEAP_BUFFER_MICROS.load(Ordering::Relaxed),
++                wait_us: SUBMISSION_US[1].load(Ordering::Relaxed),
++                prep_us: SUBMISSION_US[0].load(Ordering::Relaxed),
++                draws: crate::draw::drawn(),
++            },
++        );
+         #[cfg(feature = "diagnostics")]
+         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
+         #[cfg(feature = "diagnostics")]
+@@ -13376,6 +13413,7 @@ impl Meter {
+         let busy = card_clock_line(frames, ms);
+         crate::overlay::perf::second(busy, copy_mb);
+         crate::hostmem::second();
++        crate::cpuline::second();
+         crate::heapfeed::line(frames);
+         copy_line(frames);
+         presents_ahead_line();
+@@ -13528,7 +13566,19 @@ impl Meter {
+                     freed[1],
+                 );
+             }
+-            tracing::debug!(
++            // Ice Grammy's laptop: at info, with the pass's parts (ms a frame).
++            let parts: [f64; 4] =
++                std::array::from_fn(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / line_frames.max(1.0));
++            tracing::info!(
++                "heap pass parts per frame: finding {:.2} ms, looking {:.2} ms, spans {:.2} ms, refreshing {:.2} ms; helpers {}; caches {}",
++                parts[0], parts[1], parts[2], parts[3],
++                ["always", "ON", "OFF"][crate::heappool::MODE.load(Ordering::Relaxed) as usize],
++                ["default", "ON", "OFF"][crate::heappool::CACHES_MODE.load(Ordering::Relaxed) as usize]
++            );
++            if !crate::cardzones::times() && crate::framewaits::chain() {
++                crate::framewaits::report(line_frames.max(1.0));
++            }
++            tracing::info!(
+                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
+                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
+                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
+@@ -15407,6 +15457,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+     const CLASS: PCWSTR = w!("larp");
+     // SAFETY: registers our class once and creates a window of it.
+     unsafe {
++        // Windows' "not responding" overlay and its "close the program" choice come when the
++        // window answers no message for 5 s, which a first-run pipeline compile on a title
++        // thread or a long load does while the title is fine: they are not shown.
++        DisableProcessWindowsGhosting();
+         let instance = GetModuleHandleW(None)?;
+         let class = WNDCLASSEXW {
+             cbSize: size_of::<WNDCLASSEXW>() as u32,
+diff --git a/crates/larp-gpu/src/hostmem.rs b/crates/larp-gpu/src/hostmem.rs
+index f9c2b06..e3a1f73 100644
+--- a/crates/larp-gpu/src/hostmem.rs
++++ b/crates/larp-gpu/src/hostmem.rs
+@@ -189,6 +189,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
+         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+     };
+     tag(resource, pool, place_of(heap), bytes);
++    prioritize(pool, place_of(heap), resource);
+ }
+ 
+ /// `heap`, made for `pool` and used whole by it, is counted into it until
+@@ -197,6 +198,51 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
+     // SAFETY: a plain query of a live heap.
+     let desc = unsafe { heap.GetDesc() };
+     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
++    prioritize(pool, place_of(&desc.Properties), heap);
++}
++
++/// The residency priority of a pool's memory on the card: what every frame
++/// reads (render targets, geometry, binding, the fed graphics heap, the
++/// alias pool, frame generation's and sharpening's textures) is high, the
++/// rest normal (streamed textures, ray tracing, title memory copies). With
++/// all at one priority, a use past the budget has the system move any of it
++/// to the PC's memory ("shared"), a render target as soon as a texture
++/// nobody draws; with these, the normal ones go first. `None`: left as made.
++fn priority_of(pool: Pool) -> Option<D3D12_RESIDENCY_PRIORITY> {
++    match pool {
++        Pool::Textures
++        | Pool::Geometry
++        | Pool::Bind
++        | Pool::FedHeap
++        | Pool::AliasPool
++        | Pool::FrameGen
++        | Pool::Sharpen => Some(D3D12_RESIDENCY_PRIORITY_HIGH),
++        _ => None,
++    }
++}
++
++/// Sets `object`'s residency priority by its pool ([`priority_of`]), for
++/// memory on the card; `LARP_RESIDENCY_PRIORITY=0` turns it off.
++fn prioritize(pool: Pool, place: Place, object: &impl Interface) {
++    static ON: OnceLock<bool> = OnceLock::new();
++    let on = *ON.get_or_init(|| {
++        let on = std::env::var("LARP_RESIDENCY_PRIORITY").map_or(true, |v| v.trim() != "0");
++        tracing::info!(on, "memory account: residency priority high for what every frame reads (LARP_RESIDENCY_PRIORITY)");
++        on
++    });
++    if !on || place != Place::Card {
++        return;
++    }
++    let Some(priority) = priority_of(pool) else { return };
++    let Some(host) = crate::host::host() else { return };
++    let (Ok(device), Ok(pageable)) = (host.device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
++        return;
++    };
++    // SAFETY: one live object and one priority, both arrays of one.
++    if let Err(e) = unsafe { device.SetResidencyPriority(1, &Some(pageable), &priority) } {
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| tracing::warn!(error = %e, "memory account: a residency priority was refused (said once)"));
++    }
+ }
+ 
+ /// A heap of `crate::heaps`' of `bytes` was made at `place`;
+@@ -380,7 +426,8 @@ static OVER: AtomicBool = AtomicBool::new(false);
+ /// Once a second (the frame line's): writes the account's line every
+ /// [`EVERY`], and at once when the card's use first passes its budget.
+ pub(crate) fn second() {
+-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
++    // Info in every build (was debug): the line every EVERY, to measure memory changes.
++    if !tracing::enabled!(tracing::Level::INFO) { return; }
+     let start = *START.get_or_init(Instant::now);
+     let now = start.elapsed().as_millis() as u64;
+     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+@@ -430,7 +477,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+             )
+         },
+     );
+-    tracing::debug!(
++    tracing::info!(
+         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
+          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         if passed { ", as the card's use passes its budget" } else { "" },
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index c755eee..8e8e8d8 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -27,9 +27,12 @@ mod byteviews;
+ mod pix;
+ mod made;
+ mod heaps;
++mod heappool;
++pub mod hitch;
+ mod sparse;
+ pub mod cardmem;
+ mod hostmem;
++mod cpuline;
+ mod poolheap;
+ pub mod heapfeed;
+ /// What ends the host's render passes, counted.
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 44f2037..de77930 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -1611,6 +1611,7 @@ impl Store {
+     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+         let Some(s) = self.by_name.get_mut(&name) else {
+             add(NOT_FOUND, 1);
++            crate::cardmem::add(crate::cardmem::KEPT_MISSED, 1);
+             return None;
+         };
+         if s.key != *key {
+@@ -1629,6 +1630,7 @@ impl Store {
+             self.kept.remove(&s.since);
+             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+             add(FROM_KEPT, 1);
++            crate::cardmem::add(crate::cardmem::KEPT_FOUND, 1);
+         } else {
+             add(FROM_SHOWN, 1);
+         }
+@@ -1703,7 +1705,20 @@ impl Store {
+         self.limit = kept_limit(f.target(), kept_cap());
+         self.trim_to_limit(frame);
+         let going: u64 = self.going.iter().map(|g| g.2).sum();
+-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
++        let mut asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
++        // `LARP_KEPT_TRIM=reserve`: ask the heaps for no more free space
++        // than the reserve. With the use past the target from other pools
++        // the figure above asks for more free space than the heaps can
++        // give, and every kept texture went each frame while the use did
++        // not fall (a laptop run: 16,000 to 32,000 dropped in 30 s, 1.5 GB,
++        // with the use rising from 4.7 to 5.3 GB all the same): a dropped
++        // texture's piece stays in its heap. Capped, the next textures
++        // still find the reserve free (no heap is made for them) and the
++        // rest stays kept, to be found again with no read, detiling or
++        // upload.
++        if kept_trim_reserve() {
++            asked = asked.min(f.reserve());
++        }
+         if asked == 0 {
+             return;
+         }
+@@ -1785,6 +1800,19 @@ mod kept_cap_tests {
+         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+     }
+ }
++
++/// Whether the kept textures are dropped only down to the budget's reserve
++/// of free space (`LARP_KEPT_TRIM=reserve`, [`Store::trim`]); otherwise
++/// (`budget`, the default) as far as the use past the target asks.
++fn kept_trim_reserve() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_KEPT_TRIM").is_ok_and(|v| v.trim().eq_ignore_ascii_case("reserve"));
++        tracing::info!(mode = if on { "reserve" } else { "budget" }, "kept mip textures: dropped down to (LARP_KEPT_TRIM)");
++        on
++    })
++}
++
+ /// The bytes of the kept textures (`crate::hostmem`'s line), under the
+ /// handles' lock.
+ pub(crate) fn kept_bytes() -> u64 {
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index c978975..fb56442 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -1041,6 +1041,24 @@ pub(crate) fn line(frames: f64) {
+         return;
+     }
+     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
++    // In every build, only when something was refused: a release build
++    // shows no debug line, and a refusal for the budget sets
++    // `g_mem_stream_starved`, which a stall of seconds may follow.
++    if c[REFUSED_BUDGET] > 0.0 || c[REFUSED_ROOM] > 0.0 {
++        let t = title();
++        // SAFETY: the title's counters, eight bytes each in its image; read
++        // without its lock, for the log (as in the debug line below).
++        let (used, budget) =
++            unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
++        tracing::info!(
++            "streamed memory: refused per frame {:.2} for the budget, {:.2} for room in the arena; in use {:.1} MB \
++             of a budget of {:.1} MB (g_mem_stream_pool_used)",
++            c[REFUSED_BUDGET],
++            c[REFUSED_ROOM],
++            used as f64 / (1 << 20) as f64,
++            budget as f64 / (1 << 20) as f64,
++        );
++    }
+     // The registry walk and allocator lock below are only for the debug
+     // line. Do not stop a title present or streaming worker for a hidden line.
+     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index e84a598..bf955be 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -953,6 +953,14 @@ pub(crate) mod host;
+ mod make;
+ pub(crate) mod samplers;
+ 
++/// Host pipelines since the start: compiled (no blob, or one the host
++/// refused), created from their blobs, and of those made on a title thread
++/// that waited for them (`crate::cpuline`'s line).
++pub(crate) fn made_counts() -> [u64; 3] {
++    use std::sync::atomic::Ordering::Relaxed;
++    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::made_here()]
++}
++
+ /// Has the blobs' writer append to the lists of the title's creations
+ /// (`blobs::save_soon`); called by the host's sweep.
+ pub(crate) fn save_lists_soon() {
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 43be39c..d15a8c3 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -61,6 +61,9 @@ pub(crate) struct Pending {
+     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
+     /// per pipeline, not forever (#335).
+     dropped_once: AtomicBool,
++    /// When a budgeted wait first dropped a draw with this pipeline
++    /// ([`drop_window_open`]), ms since [`since_start_ms`]'s start plus 1; 0: never.
++    first_drop_ms: AtomicU64,
+     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
+     /// made with its graphics state.
+     base: Option<Arc<Pending>>,
+@@ -86,6 +89,7 @@ impl Pending {
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_once: AtomicBool::new(false),
++            first_drop_ms: AtomicU64::new(0),
+             base: None,
+         }
+     }
+@@ -105,6 +109,7 @@ impl Pending {
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_once: AtomicBool::new(false),
++            first_drop_ms: AtomicU64::new(0),
+             base: Some(base.clone()),
+         }
+     }
+@@ -508,7 +513,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+         match budgeted_wait(
+             p.lasting(),
+             p.base.is_some(),
+-            p.dropped_once.load(Ordering::Relaxed),
++            // Ice Grammy: LARP_PIPELINE_DROP_MS lets it drop for a window after its first drop.
++            !drop_window_open(p),
+             pipeline_wait_budget(),
+             quad_variant_waits(),
+         ) {
+@@ -521,6 +527,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+             BudgetedWait::Wait(budget) => {
+                 wait_budgeted(p, frame, budget);
+                 if p.made.get().is_none() {
++                    let _ = p.first_drop_ms.compare_exchange(0, since_start_ms() + 1, Ordering::Relaxed, Ordering::Relaxed);
+                     // This pipeline has now lost a draw to the budget once;
+                     // the next ask waits in full (below), so an unknown
+                     // one-time draw can only be lost once, never forever.
+@@ -593,6 +600,37 @@ fn quad_variant_waits() -> bool {
+     })
+ }
+ 
++/// Milliseconds since the first call.
++fn since_start_ms() -> u64 {
++    static START: OnceLock<Instant> = OnceLock::new();
++    START.get_or_init(Instant::now).elapsed().as_millis() as u64
++}
++
++/// Whether a budgeted wait may still drop a draw with `p` (the title's thread then goes on
++/// and the workers make it) rather than wait for it in full: until `LARP_PIPELINE_DROP_MS`
++/// (default 0: only the first drop, upstream's #335) have passed since its first drop. A
++/// one-time draw is lost at its first drop either way; a window of seconds turns a compile
++/// of 1-3 s on a title thread (the whole frame stopped, "not responding") into an object
++/// missing for that long. Lasting pipelines never drop ([`Pending::lasting`]).
++fn drop_window_open(p: &Pending) -> bool {
++    static WINDOW: OnceLock<u64> = OnceLock::new();
++    let window = *WINDOW.get_or_init(|| {
++        let ms = std::env::var("LARP_PIPELINE_DROP_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64);
++        if ms > 0 {
++            tracing::info!(ms, "pipelines: a pipeline being made may drop its draws this long before they wait (LARP_PIPELINE_DROP_MS)");
++        }
++        ms
++    });
++    let first = p.first_drop_ms.load(Ordering::Relaxed);
++    if first == 0 {
++        return true;
++    }
++    if window == 0 {
++        return false;
++    }
++    since_start_ms() + 1 - first < window
++}
++
+ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
+     let ms = raw?.trim().parse::<u64>().ok()?;
+     (ms > 0).then(|| Duration::from_millis(ms))
+@@ -1008,6 +1046,11 @@ fn make_here(p: &Pending) {
+ 
+ /// Pipelines made by the title's threads that waited for them ([`claim`]).
+ static MADE_HERE: AtomicU64 = AtomicU64::new(0);
++
++/// [`MADE_HERE`] now.
++pub(super) fn made_here() -> u64 {
++    MADE_HERE.load(Ordering::Relaxed)
++}
+ /// Title threads making a pipeline now ([`make_here`]), workers making one
+ /// now, and workers started ([`workers`]).
+ static HERE_NOW: AtomicU64 = AtomicU64::new(0);
+@@ -1146,7 +1189,15 @@ fn queue(p: &Arc<Pending>) {
+ /// the workers. The first creation starts the listed ones ([`listed`]).
+ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+     static LISTED: std::sync::Once = std::sync::Once::new();
+-    LISTED.call_once(listed);
++    LISTED.call_once(|| {
++        if prewarm_mode() != Prewarm::Off {
++            listed();
++        } else {
++            // Without the listed ones the bar still shows what the title waits for.
++            LISTED_QUEUED.store(true, Ordering::Relaxed);
++            progress();
++        }
++    });
+     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
+     let p = shared(p);
+     queue(&p);
+@@ -1164,9 +1215,52 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+ /// keys a previous draw requested. Many pipelines share render targets
+ /// with fading draws but never use the mask. A first request for a new
+ /// variant is handled by [`ready`], including its usual cache lookup.
++/// `LARP_PREWARM`: what is done at the start with the pipelines of
++/// earlier runs. `hold` (default): all are made, the title held at its menu
++/// meanwhile. `background`: all are made, the title not held (the ones it
++/// asks for before they are made are made then). `off`: none, each made
++/// when the title first asks for it.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Prewarm {
++    Hold,
++    Background,
++    Off,
++}
++
++fn prewarm_mode() -> Prewarm {
++    static MODE: OnceLock<Prewarm> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        let mode = match std::env::var("LARP_PREWARM").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
++            "off" | "0" => Prewarm::Off,
++            "background" | "bg" => Prewarm::Background,
++            _ => Prewarm::Hold,
++        };
++        if mode != Prewarm::Hold {
++            tracing::info!(
++                mode = if mode == Prewarm::Off { "off" } else { "background" },
++                "pipelines: the title is not held at its menu (LARP_PREWARM)"
++            );
++        }
++        mode
++    })
++}
++
+ fn listed() {
+-    HOLD.store(true, Ordering::Relaxed);
+-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
++    let background = prewarm_mode() == Prewarm::Background;
++    if background {
++        // Nothing waits for the listed ones: the hold has nothing to end.
++        LISTED_QUEUED.store(true, Ordering::Relaxed);
++    } else {
++        HOLD.store(true, Ordering::Relaxed);
++    }
++    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
++        let put = |p: &Arc<Pending>| {
++            if background {
++                trickle(p);
++            } else {
++                queue(p);
++            }
++        };
+         let began = Instant::now();
+         let bytes = super::created::container_bytes();
+         let mut stored = super::created::ListedShaders::new(&bytes);
+@@ -1183,10 +1277,10 @@ fn listed() {
+                 return;
+             };
+             let p = shared(Pending::new(shaders, listed.graphics()));
+-            queue(&p);
++            put(&p);
+             queued += 1;
+             if p.graphics.is_some() && with_variant.contains(p.key()) {
+-                queue(&shared(Pending::quad_of(&p)));
++                put(&shared(Pending::quad_of(&p)));
+                 variants += 1;
+             }
+         });
+@@ -1207,6 +1301,67 @@ fn listed() {
+     progress();
+ }
+ 
++/// `LARP_PREWARM=background`: a listed pipeline is handed to the workers
++/// only while fewer than [`trickle_depth`] are queued or being made in all
++/// and the title is not waiting for every one ([`wait_until_all_made`]), so
++/// the listed ones never stand before the title's own creations (which it
++/// may wait for) and take one or two processors at most.
++fn trickle(p: &Arc<Pending>) {
++    while WAITING.load(Ordering::Relaxed) >= trickle_depth() || AT_PHASES.load(Ordering::Relaxed) || title_busy() {
++        std::thread::sleep(Duration::from_millis(20));
++    }
++    queue(p);
++}
++
++/// `LARP_PREWARM_IDLE_MS=n` (default 0: off): the listed pipelines wait
++/// ([`trickle`]) while the title's frames take longer than `n` ms (frames
++/// counted over half a second or more): in play the processor is the
++/// limit (a laptop: the title's main thread 58-73 ms of a 60 ms frame, 9.6
++/// processors busy, a pipeline worker 25 ms a frame), and a pipeline the
++/// title asks for is made all the same (it does not trickle). At its menus
++/// and loading screens, and in a quiet frame rate, they go on.
++fn title_busy() -> bool {
++    static MS: OnceLock<u64> = OnceLock::new();
++    let ms = *MS.get_or_init(|| {
++        let ms = std::env::var("LARP_PREWARM_IDLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64);
++        if ms > 0 {
++            tracing::info!(ms, "pipelines: listed ones wait while the title's frames take longer (LARP_PREWARM_IDLE_MS)");
++        }
++        ms
++    });
++    if ms == 0 {
++        return false;
++    }
++    // (when the window began, the frame then, the answer of the last window)
++    static WINDOW: std::sync::Mutex<Option<(Instant, u64, bool)>> = std::sync::Mutex::new(None);
++    static PAUSED: AtomicU64 = AtomicU64::new(0);
++    let mut w = WINDOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    let frame = crate::frame::current();
++    let Some((began, first, busy)) = *w else {
++        *w = Some((Instant::now(), frame, false));
++        return false;
++    };
++    let elapsed = began.elapsed();
++    if elapsed < Duration::from_millis(500) {
++        return busy;
++    }
++    let frames = frame.saturating_sub(first);
++    let now_busy = frames > 0 && elapsed.as_millis() as u64 > ms * frames;
++    if now_busy && !busy && PAUSED.fetch_add(1, Ordering::Relaxed) == 0 {
++        tracing::info!(ms, "pipelines: the listed ones wait, the title's frames are slow (said once)");
++    }
++    *w = Some((Instant::now(), frame, now_busy));
++    now_busy
++}
++
++/// `LARP_PREWARM_DEPTH` (1-16, default 2): how many may be in the workers' hands at once ([`trickle`]).
++fn trickle_depth() -> u64 {
++    static DEPTH: OnceLock<u64> = OnceLock::new();
++    *DEPTH.get_or_init(|| {
++        std::env::var("LARP_PREWARM_DEPTH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2u64).clamp(1, 16)
++    })
++}
++
+ /// Whether [`listed`] has queued all it had.
+ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+ 
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 6de3488..8e02f50 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -3123,6 +3123,9 @@ fn parse_texture_at_cache(raw: Option<&str>) -> bool {
+ /// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
+ /// off / `0`; `1`/`on`/`true`/`yes` enables).
+ fn texture_at_cache_on() -> bool {
++    if let Some(on) = crate::heappool::caches_ab() {
++        return on;
++    }
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| {
+         let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 9a19f77..bf399c1 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -2190,6 +2190,14 @@ fn post_asks(d: u64) -> Vec<u64> {
+ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
+     let Some(ready) = ready() else { return };
+     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
++    // `LARP_RT_OFF=1`: the title's prebuilt (dehydrated) bottom levels are not built either,
++    // as the ones it sizes (`prebuild`): their blocks are reserved buffers, so one never built
++    // in maps no memory, and a top level's instance naming one gets mask 0.
++    if rt_off() {
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| tracing::info!("LARP_RT_OFF: the title's prebuilt ray-tracing structures are not built"));
++        return;
++    }
+     #[cfg(not(feature = "diagnostics"))]
+     let _ = cpu;
+     let mut jobs = Vec::new();
+@@ -2671,6 +2679,18 @@ fn host_inputs(
+ /// ray tracing ([`ready`]): the console library answers ([`crate::bvh`]). The stream
+ /// description (the console's, of a dehydrated structure) is null at every call the title
+ /// makes; one that is not is said once, counted and not read.
++/// Whether `LARP_RT_OFF` asks for no bottom levels ([`prebuild`]); said once.
++fn rt_off() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_RT_OFF").is_ok_and(|v| v == "1");
++        if on {
++            tracing::info!("LARP_RT_OFF: no bottom-level ray-tracing structures are made; rays meet nothing");
++        }
++        on
++    })
++}
++
+ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
+     let Some(ready) = ready() else {
+         C[C_PREBUILD_CONSOLE].fetch_add(1, Ordering::Relaxed);
+@@ -2687,6 +2707,14 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
+             );
+         });
+     }
++    // `LARP_RT_OFF=1`: every bottom level is answered 0, the title's own word for no
++    // structure (as for inputs the layer does not build): it allocates and builds none, and
++    // its top levels name none, so their instances get mask 0 and rays meet nothing. Saves
++    // the bottom levels' card memory and their builds; what the title traces shows as missed.
++    if rt_off() && header(inputs).is_ok_and(|h| !h.top) {
++        C[C_PREBUILD_BOTTOM].fetch_add(1, Ordering::Relaxed);
++        return Some([0; 3]);
++    }
+     let stand_in = ready.empty_gpu;
+     let sized = header(inputs).and_then(|h| {
+         let mut geometries = Vec::new();
+diff --git a/crates/larp-gpu/src/stall.rs b/crates/larp-gpu/src/stall.rs
+index dc6fb82..20e2a3d 100644
+--- a/crates/larp-gpu/src/stall.rs
++++ b/crates/larp-gpu/src/stall.rs
+@@ -328,7 +328,7 @@ fn stacks(why: &str) {
+ }
+ 
+ /// The name a thread was given (`SetThreadDescription`), if any.
+-fn name_of(thread: u32) -> String {
++pub(crate) fn name_of(thread: u32) -> String {
+     use windows_sys::Win32::Foundation::CloseHandle;
+     use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+     // SAFETY: a handle opened and closed here; the description is the
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index 28da719..c22524e 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -9,7 +9,7 @@
+ //! is there already asks the kernel for nothing.
+ //!
+ //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
+-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
++//! built by `build.rs`), behind the functions here: heaps of [`block`]
+ //! bytes in two pools of the layer's, by what they may hold
+ //! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
+ //! one size), and a piece taken back when the host destroys the texture
+@@ -63,7 +63,20 @@ unsafe extern "C" {
+ 
+ /// The size of a heap of the pools': textures of up to this are cut from
+ /// such heaps (the allocator's own default size for its heaps).
+-pub(crate) const BLOCK: u64 = 64 << 20;
++/// `LARP_TEX_HEAP_MB` (4 to 256, a power of two) sets it: smaller heaps are
++/// emptied, and given back to the card, more often when textures come and
++/// go (one run at 64 MB: 24 heaps, 1,029 MB of them free while the card's
++/// use was 600 MB past its budget).
++pub(crate) fn block() -> u64 {
++    static MB: OnceLock<u64> = OnceLock::new();
++    *MB.get_or_init(|| {
++        std::env::var("LARP_TEX_HEAP_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .filter(|mb| (4..=256).contains(mb) && mb.is_power_of_two())
++            .unwrap_or(64)
++    }) << 20
++}
+ 
+ /// The allocator and its pools (the shim's `Heaps`), kept for the run.
+ struct Allocator(*mut c_void);
+@@ -85,7 +98,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                     let mut allocator = std::ptr::null_mut();
+-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
++                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
+                     Ok(Allocator(allocator))
+                 })()
+             };
+@@ -94,7 +107,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+                     tracing::info!(
+                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
+                          layer's pools, a heap made while the card's budget allows",
+-                        BLOCK >> 20
++                        block() >> 20
+                     );
+                     Some(allocator)
+                 }
+@@ -120,7 +133,7 @@ pub(crate) fn texture(
+     let allocator = allocator(host)?;
+     let mut texture = std::ptr::null_mut();
+     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+-    let grow = crate::cardmem::may_grow(BLOCK);
++    let grow = crate::cardmem::may_grow(block());
+     // SAFETY: the allocator and the device are live; `desc` is a whole
+     // description the caller holds; the out pointers are ours.
+     let made = unsafe {
+diff --git a/crates/larp-hle/src/modules/apu.rs b/crates/larp-hle/src/modules/apu.rs
+index 7ccd5be..8dda50e 100644
+--- a/crates/larp-hle/src/modules/apu.rs
++++ b/crates/larp-hle/src/modules/apu.rs
+@@ -779,6 +779,43 @@ mod tests {
+         }
+     }
+ 
++    /// Ice Grammy's laptop: Opus decode speed, to compare builds
++    /// (`cargo test --release -p larp-hle bench_opus -- --ignored --nocapture`).
++    #[test]
++    #[ignore]
++    fn bench_opus() {
++        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
++        let mut seed = 1u32;
++        let packets: Vec<Vec<u8>> = (0..500)
++            .map(|p| {
++                let pcm: Vec<f32> = (0..960 * 2)
++                    .map(|i| {
++                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                        let t = (p * 960 + i / 2) as f32 / 48_000.0;
++                        (t * (200.0 + p as f32 * 7.0) * std::f32::consts::TAU).sin() * 0.4
++                            + (seed >> 8) as f32 / 16_777_216.0 * 0.1
++                    })
++                    .collect();
++                let mut out = [0u8; 1500];
++                let n = encoder.encode(&pcm, 960, &mut out).unwrap();
++                out[..n].to_vec()
++            })
++            .collect();
++        let mut decoder = OpusDecoder::new(48_000, 2).unwrap();
++        let mut pcm = vec![0f32; MAX_FRAMES * 2];
++        let mut best = f64::MAX;
++        for _ in 0..7 {
++            let t = std::time::Instant::now();
++            for _ in 0..4 {
++                for p in &packets {
++                    std::hint::black_box(decoder.decode(p, MAX_FRAMES, &mut pcm).unwrap());
++                }
++            }
++            best = best.min(t.elapsed().as_secs_f64());
++        }
++        println!("opus: {:.2} us per 20 ms stereo packet", best * 1e6 / 2000.0);
++    }
++
+     #[test]
+     fn the_converter_follows_its_pitch() {
+         // Pitch 1: the input as it is (behind by the one frame it needs).
+diff --git a/crates/larp-hle/src/modules/dsp.rs b/crates/larp-hle/src/modules/dsp.rs
+index 32503c4..a78b469 100644
+--- a/crates/larp-hle/src/modules/dsp.rs
++++ b/crates/larp-hle/src/modules/dsp.rs
+@@ -38,12 +38,47 @@ const FFT_LOG2: u32 = 11;
+ const IR_SENTINEL: u32 = 0xFFFF_ACE1;
+ const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
+ 
++#[derive(Clone, Copy, Default)]
++#[repr(C)]
++struct Complex {
++    re: f32,
++    im: f32,
++}
++
++impl Complex {
++    const ZERO: Self = Self { re: 0.0, im: 0.0 };
++
++    #[inline]
++    fn conj(self) -> Self {
++        Self {
++            re: self.re,
++            im: -self.im,
++        }
++    }
++
++    #[inline]
++    fn mul(self, rhs: Self) -> Self {
++        Self {
++            re: self.re * rhs.re - self.im * rhs.im,
++            im: self.re * rhs.im + self.im * rhs.re,
++        }
++    }
++
++    #[inline]
++    fn mul_add_to(&self, rhs: Self, acc: &mut Self) {
++        acc.re += self.re * rhs.re - self.im * rhs.im;
++        acc.im += self.re * rhs.im + self.im * rhs.re;
++    }
++}
++
+ struct FftPlan {
++    /// The full 2048-point transform's (the tests' reference).
++    #[cfg_attr(not(test), allow(dead_code))]
+     bit_rev: [u16; FFT_SIZE],
+-    fwd_re: Vec<f32>,
+-    fwd_im: Vec<f32>,
+-    inv_re: Vec<f32>,
+-    inv_im: Vec<f32>,
++    /// Bit reversal of a half-size (1024-point) transform.
++    bit_rev_half: [u16; HALF_BINS],
++    fwd_twiddles: Vec<Complex>,
++    inv_twiddles: Vec<Complex>,
+ }
+ 
+ static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
+@@ -55,130 +90,139 @@ fn fft_plan() -> &'static FftPlan {
+         for i in 0..FFT_SIZE {
+             bit_rev[i] = (i as u16).reverse_bits() >> shift;
+         }
+-        let mut fwd_re = Vec::with_capacity(FFT_SIZE - 1);
+-        let mut fwd_im = Vec::with_capacity(FFT_SIZE - 1);
+-        let mut inv_re = Vec::with_capacity(FFT_SIZE - 1);
+-        let mut inv_im = Vec::with_capacity(FFT_SIZE - 1);
++        let mut bit_rev_half = [0u16; HALF_BINS];
++        for (i, r) in bit_rev_half.iter_mut().enumerate() {
++            *r = (i as u16).reverse_bits() >> (shift + 1);
++        }
++        let mut fwd_twiddles = Vec::with_capacity(FFT_SIZE - 1);
++        let mut inv_twiddles = Vec::with_capacity(FFT_SIZE - 1);
+         for stage in 0..FFT_LOG2 {
+             let half = 1usize << stage;
+             let len = (half << 1) as f64;
+             for k in 0..half {
+                 let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
+                 let (sin, cos) = angle.sin_cos();
+-                let (c, s) = (cos as f32, sin as f32);
+-                fwd_re.push(c);
+-                fwd_im.push(-s);
+-                inv_re.push(c);
+-                inv_im.push(s);
++                fwd_twiddles.push(Complex {
++                    re: cos as f32,
++                    im: -sin as f32,
++                });
++                inv_twiddles.push(Complex {
++                    re: cos as f32,
++                    im: sin as f32,
++                });
+             }
+         }
+         FftPlan {
+             bit_rev,
+-            fwd_re,
+-            fwd_im,
+-            inv_re,
+-            inv_im,
++            bit_rev_half,
++            fwd_twiddles,
++            inv_twiddles,
+         }
+     })
+ }
+ 
+-#[inline(always)]
+-fn fft_butterfly_block(
+-    are: &mut [f32],
+-    aim: &mut [f32],
+-    bre: &mut [f32],
+-    bim: &mut [f32],
+-    wr: &[f32],
+-    wi: &[f32],
+-) {
+-    let len = are
+-        .len()
+-        .min(aim.len())
+-        .min(bre.len())
+-        .min(bim.len())
+-        .min(wr.len())
+-        .min(wi.len());
+-    let are = &mut are[..len];
+-    let aim = &mut aim[..len];
+-    let bre = &mut bre[..len];
+-    let bim = &mut bim[..len];
+-    let wr = &wr[..len];
+-    let wi = &wi[..len];
+-    for k in 0..len {
+-        let (ar, ai) = (are[k], aim[k]);
+-        let (br, bi) = (bre[k], bim[k]);
+-        let (cr, ci) = (wr[k], wi[k]);
+-        let tr = br * cr - bi * ci;
+-        let ti = br * ci + bi * cr;
+-        are[k] = ar + tr;
+-        aim[k] = ai + ti;
+-        bre[k] = ar - tr;
+-        bim[k] = ai - ti;
+-    }
++/// In-place radix-2 DIT FFT (unnormalized for both forward and inverse).
++#[cfg(test)]
++fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
++    fft_n(&mut buf[..], &fft_plan().bit_rev, inverse);
+ }
+ 
+-/// In-place radix-2 DIT FFT over split real/imaginary arrays (unnormalized for
+-/// both forward and inverse) so butterfly stages auto-vectorize cleanly.
+-fn fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
++/// In-place radix-2 DIT FFT of `buf.len()` points (2048 or 1024), with that
++/// size's bit reversal (unnormalized for both forward and inverse).
++fn fft_n(buf: &mut [Complex], bit_rev: &[u16], inverse: bool) {
+     let plan = fft_plan();
+-    for i in 0..FFT_SIZE {
+-        let j = plan.bit_rev[i] as usize;
++    let size = buf.len();
++    debug_assert_eq!(bit_rev.len(), size);
++    for i in 0..size {
++        let j = bit_rev[i] as usize;
+         if i < j {
+-            re.swap(i, j);
+-            im.swap(i, j);
++            buf.swap(i, j);
+         }
+     }
+-    let (tw_re, tw_im) = if inverse {
+-        (plan.inv_re.as_slice(), plan.inv_im.as_slice())
++    let twiddles_all = if inverse {
++        &plan.inv_twiddles
+     } else {
+-        (plan.fwd_re.as_slice(), plan.fwd_im.as_slice())
++        &plan.fwd_twiddles
+     };
+-    // Stage 0 (half = 1): twiddle is (1.0, 0.0).
+-    for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
+-        let (ar, br) = (rc[0], rc[1]);
+-        let (ai, bi) = (ic[0], ic[1]);
+-        rc[0] = ar + br;
+-        rc[1] = ar - br;
+-        ic[0] = ai + bi;
+-        ic[1] = ai - bi;
++    let mut half = 1usize;
++    while half < size {
++        let twiddles = &twiddles_all[(half - 1)..(half - 1 + half)];
++        for block in buf.chunks_exact_mut(half << 1) {
++            let (lo, hi) = block.split_at_mut(half);
++            for ((u, v), w) in lo.iter_mut().zip(hi.iter_mut()).zip(twiddles) {
++                let t = v.mul(*w);
++                let a = *u;
++                *u = Complex {
++                    re: a.re + t.re,
++                    im: a.im + t.im,
++                };
++                *v = Complex {
++                    re: a.re - t.re,
++                    im: a.im - t.im,
++                };
++            }
++        }
++        half <<= 1;
+     }
+-    // Stage 1 (half = 2): two butterflies per 4-element block.
+-    let (c0r, c0i, c1r, c1i) = (tw_re[1], tw_im[1], tw_re[2], tw_im[2]);
+-    for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+-        let (t0r, t0i) = (rc[2] * c0r - ic[2] * c0i, rc[2] * c0i + ic[2] * c0r);
+-        let (t1r, t1i) = (rc[3] * c1r - ic[3] * c1i, rc[3] * c1i + ic[3] * c1r);
+-        let (a0r, a0i, a1r, a1i) = (rc[0], ic[0], rc[1], ic[1]);
+-        rc[0] = a0r + t0r;
+-        ic[0] = a0i + t0i;
+-        rc[2] = a0r - t0r;
+-        ic[2] = a0i - t0i;
+-        rc[1] = a1r + t1r;
+-        ic[1] = a1i + t1i;
+-        rc[3] = a1r - t1r;
+-        ic[3] = a1i - t1i;
++}
++
++/// `acc[b] += x[b] * h[b]` for every bin (Ice Grammy's laptop: with AVX2 and FMA
++/// where the processor has them, found once).
++fn mac(acc: &mut [Complex], x: &[Complex], h: &[Complex]) {
++    #[cfg(target_arch = "x86_64")]
++    {
++        static FAST: OnceLock<bool> = OnceLock::new();
++        if *FAST.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
++            // SAFETY: the processor has AVX2 and FMA.
++            unsafe { mac_avx2(acc, x, h) };
++            return;
++        }
++    }
++    mac_plain(acc, x, h);
++}
++
++#[inline(always)]
++fn mac_plain(acc: &mut [Complex], x: &[Complex], h: &[Complex]) {
++    for ((a, x), h) in acc.iter_mut().zip(x).zip(h) {
++        x.mul_add_to(*h, a);
+     }
+-    for stage in 2..FFT_LOG2 {
+-        let half = 1usize << stage;
+-        let step = half << 1;
+-        let wr = &tw_re[(half - 1)..(half - 1 + half)];
+-        let wi = &tw_im[(half - 1)..(half - 1 + half)];
+-        for (rc, ic) in re.chunks_exact_mut(step).zip(im.chunks_exact_mut(step)) {
+-            let (are, bre) = rc.split_at_mut(half);
+-            let (aim, bim) = ic.split_at_mut(half);
+-            fft_butterfly_block(are, aim, bre, bim, wr, wi);
++}
++
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2,fma")]
++unsafe fn mac_avx2(acc: &mut [Complex], x: &[Complex], h: &[Complex]) {
++    use std::arch::x86_64::*;
++    let n = acc.len().min(x.len()).min(h.len());
++    let quads = n / 4;
++    let (pa, px, ph) = (acc.as_mut_ptr().cast::<f32>(), x.as_ptr().cast::<f32>(), h.as_ptr().cast::<f32>());
++    // SAFETY: 4 bins (8 floats) at a time within `n` bins of each slice;
++    // `Complex` is two f32 (re, im) in order.
++    unsafe {
++        for q in 0..quads {
++            let o = q * 8;
++            let xv = _mm256_loadu_ps(px.add(o));
++            let hv = _mm256_loadu_ps(ph.add(o));
++            let av = _mm256_loadu_ps(pa.add(o));
++            // (xr hr - xi hi, xr hi + xi hr)
++            let h_re = _mm256_moveldup_ps(hv);
++            let h_im = _mm256_movehdup_ps(hv);
++            let x_sw = _mm256_permute_ps(xv, 0b10_11_00_01);
++            let t = _mm256_mul_ps(x_sw, h_im);
++            let prod = _mm256_fmaddsub_ps(xv, h_re, t);
++            _mm256_storeu_ps(pa.add(o), _mm256_add_ps(av, prod));
+         }
+     }
++    mac_plain(&mut acc[quads * 4..n], &x[quads * 4..n], &h[quads * 4..n]);
+ }
+ 
+ struct ConvolutionState {
+-    ir_re: Vec<f32>,
+-    ir_im: Vec<f32>,
++    ir_partitions: Vec<Complex>,
+     num_partitions: usize,
+-    ring_re: Vec<f32>,
+-    ring_im: Vec<f32>,
++    ring: Vec<Complex>,
+     ring_head: usize,
+-    fft_re: Box<[f32; FFT_SIZE]>,
+-    fft_im: Box<[f32; FFT_SIZE]>,
++    fft_buf: Box<[Complex; FFT_SIZE]>,
++    /// The half-size transforms' buffer.
++    half: Box<[Complex; HALF_BINS]>,
+ }
+ 
+ impl ConvolutionState {
+@@ -201,92 +245,110 @@ impl ConvolutionState {
+         if num_partitions == 0 {
+             return None;
+         }
+-        let mut ir_re = Vec::with_capacity(num_partitions * HALF_BINS);
+-        let mut ir_im = Vec::with_capacity(num_partitions * HALF_BINS);
++        let mut ir_partitions = Vec::with_capacity(num_partitions * HALF_BINS);
+         for p in 0..num_partitions {
+             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
+             for b in 0..HALF_BINS {
+-                ir_re.push(part[2 * b]);
+-                ir_im.push(part[2 * b + 1]);
++                ir_partitions.push(Complex {
++                    re: part[2 * b],
++                    im: part[2 * b + 1],
++                });
+             }
+         }
+         Some(Self {
+-            ir_re,
+-            ir_im,
++            ir_partitions,
+             num_partitions,
+-            ring_re: vec![0.0; num_partitions * HALF_BINS],
+-            ring_im: vec![0.0; num_partitions * HALF_BINS],
++            ring: vec![Complex::ZERO; num_partitions * HALF_BINS],
+             ring_head: 0,
+-            fft_re: Box::new([0.0; FFT_SIZE]),
+-            fft_im: Box::new([0.0; FFT_SIZE]),
++            fft_buf: Box::new([Complex::ZERO; FFT_SIZE]),
++            half: Box::new([Complex::ZERO; HALF_BINS]),
+         })
+     }
+ 
++    /// Ice Grammy's laptop: the 2048-point transforms of real signals done as
++    /// 1024-point complex ones (even samples as real parts, odd as
++    /// imaginary) plus a split pass: half the work, the same bins.
+     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+-        self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
+-        self.fft_re[BLOCK_SIZE..].fill(0.0);
+-        self.fft_im.fill(0.0);
+-
+-        fft(&mut self.fft_re, &mut self.fft_im, false);
+-
+-        let head = self.ring_head;
+-        let head_offset = head * HALF_BINS;
+-        self.ring_re[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_re[..HALF_BINS]);
+-        self.ring_im[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_im[..HALF_BINS]);
+-
+-        let split = head_offset + HALF_BINS;
+-        let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);
+-        let (ring_im_first, ring_im_second) = self.ring_im.split_at(split);
+-        let (ir_re_first, ir_re_second) = self.ir_re.split_at(split);
+-        let (ir_im_first, ir_im_second) = self.ir_im.split_at(split);
+-
+-        let acc_re = &mut self.fft_re[..HALF_BINS];
+-        let acc_im = &mut self.fft_im[..HALF_BINS];
+-        acc_re.fill(0.0);
+-        acc_im.fill(0.0);
+-        for (rr, ri, ir, ii) in [
+-            (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
+-            (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
+-        ] {
+-            for (((xr, xi), ir_p), ii_p) in rr
+-                .chunks_exact(HALF_BINS)
+-                .rev()
+-                .zip(ri.chunks_exact(HALF_BINS).rev())
+-                .zip(ir.chunks_exact(HALF_BINS))
+-                .zip(ii.chunks_exact(HALF_BINS))
+-            {
+-                for b in 0..HALF_BINS {
+-                    let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
+-                    acc_re[b] += xr * ir_v - xi * ii_v;
+-                    acc_im[b] += xr * ii_v + xi * ir_v;
+-                }
+-            }
++        let plan = fft_plan();
++        // W^k = e^{-2 pi i k / 2048}, k < 1024: the last stage's twiddles.
++        let fwd_w = &plan.fwd_twiddles[HALF_BINS - 1..HALF_BINS - 1 + HALF_BINS];
++        let inv_w = &plan.inv_twiddles[HALF_BINS - 1..HALF_BINS - 1 + HALF_BINS];
++        let z = &mut self.half[..];
++        // The block, zero padded to 2048: 1024 samples, 512 pairs.
++        for (n, c) in z[..BLOCK_SIZE / 2].iter_mut().enumerate() {
++            *c = Complex {
++                re: input[2 * n],
++                im: input[2 * n + 1],
++            };
++        }
++        z[BLOCK_SIZE / 2..].fill(Complex::ZERO);
++        fft_n(z, &plan.bit_rev_half, false);
++
++        // X[k] = E[k] + W^k O[k], E = (Z[k] + conj Z[-k]) / 2,
++        // O = (Z[k] - conj Z[-k]) / 2i, straight into the ring.
++        let head_offset = self.ring_head * HALF_BINS;
++        let spectrum = &mut self.ring[head_offset..head_offset + HALF_BINS];
++        for k in 0..HALF_BINS {
++            let a = z[k];
++            let b = z[(HALF_BINS - k) % HALF_BINS].conj();
++            let e = Complex {
++                re: 0.5 * (a.re + b.re),
++                im: 0.5 * (a.im + b.im),
++            };
++            let o = Complex {
++                re: 0.5 * (a.im - b.im),
++                im: -0.5 * (a.re - b.re),
++            };
++            let t = o.mul(fwd_w[k]);
++            spectrum[k] = Complex {
++                re: e.re + t.re,
++                im: e.im + t.im,
++            };
+         }
+ 
+-        self.ring_head = if head + 1 == self.num_partitions {
+-            0
+-        } else {
+-            head + 1
+-        };
+-
+-        self.fft_re[HALF_BINS] = 0.0;
+-        self.fft_im[HALF_BINS] = 0.0;
+-        for b in 1..HALF_BINS {
+-            self.fft_re[FFT_SIZE - b] = self.fft_re[b];
+-            self.fft_im[FFT_SIZE - b] = -self.fft_im[b];
++        self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
++        for k in 0..self.num_partitions {
++            let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
++            let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
++            let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
++            mac(&mut self.fft_buf[..HALF_BINS], x_part, ir_part);
+         }
+ 
+-        fft(&mut self.fft_re, &mut self.fft_im, true);
++        self.ring_head = (self.ring_head + 1) % self.num_partitions;
++
++        // The inverse of the Hermitian spectrum these bins make (bin 1024
++        // zero; bin 0's imaginary part gives only imaginary output, which
++        // was never read): Z[k] = E'[k] + i O'[k], E' = Y[k] + conj Y[1024-k],
++        // O' = (Y[k] - conj Y[1024-k]) e^{2 pi i k / 2048}; its 1024-point
++        // inverse holds output 2n as real part and 2n + 1 as imaginary.
++        let y = &self.fft_buf[..HALF_BINS];
++        let z = &mut self.half[..];
++        for k in 0..HALF_BINS {
++            let a = if k == 0 { Complex { re: y[0].re, im: 0.0 } } else { y[k] };
++            let b = if k == 0 { Complex::ZERO } else { y[HALF_BINS - k].conj() };
++            let e = Complex {
++                re: a.re + b.re,
++                im: a.im + b.im,
++            };
++            let o = Complex {
++                re: a.re - b.re,
++                im: a.im - b.im,
++            }
++            .mul(inv_w[k]);
++            z[k] = Complex {
++                re: e.re - o.im,
++                im: e.im + o.re,
++            };
++        }
++        fft_n(z, &plan.bit_rev_half, true);
+ 
+         let gain_start = gains[0];
+         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+-        for (i, (dst, &re)) in output[..BLOCK_SIZE]
+-            .iter_mut()
+-            .zip(&self.fft_re[BLOCK_SIZE..FFT_SIZE])
+-            .enumerate()
+-        {
++        for i in 0..BLOCK_SIZE {
+             let gain = gain_start + gain_step * (i as f32);
+-            *dst = re * IFFT_SCALE * gain;
++            let c = z[(BLOCK_SIZE + i) / 2];
++            let sample = if i % 2 == 0 { c.re } else { c.im };
++            output[i] = sample * IFFT_SCALE * gain;
+         }
+     }
+ }
+@@ -537,6 +599,95 @@ mod tests {
+         }
+     }
+ 
++    /// The half-size transforms give what the full 2048-point ones gave
++    /// (the convolution before Ice Grammy's laptop change, kept here as reference).
++    #[test]
++    fn half_size_matches_full_transform() {
++        let mut seed = 3u32;
++        let mut rnd = move || {
++            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (seed >> 8) as f32 / 16_777_216.0 - 0.5
++        };
++        let ir: Vec<f32> = (0..5 * FFT_SIZE).map(|_| rnd() * 0.1).collect();
++        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
++        let mut conv = ConvolutionState::from_desc(&desc).unwrap();
++        let parts = conv.num_partitions;
++        let irp = conv.ir_partitions.clone();
++        let mut ring = vec![Complex::ZERO; parts * HALF_BINS];
++        let mut head = 0;
++        let mut buf = Box::new([Complex::ZERO; FFT_SIZE]);
++        let mut worst = 0f32;
++        for block in 0..9 {
++            let input: Vec<f32> = (0..BLOCK_SIZE).map(|_| rnd()).collect();
++            let gains = [0.5 + block as f32 * 0.1, 0.9];
++            let mut output = vec![0.0f32; BLOCK_SIZE];
++            conv.process(&input, &mut output, gains);
++            // Reference: the full-size algorithm.
++            for i in 0..FFT_SIZE {
++                buf[i] = Complex { re: if i < BLOCK_SIZE { input[i] } else { 0.0 }, im: 0.0 };
++            }
++            fft(&mut buf, false);
++            ring[head * HALF_BINS..(head + 1) * HALF_BINS].copy_from_slice(&buf[..HALF_BINS]);
++            buf[..HALF_BINS].fill(Complex::ZERO);
++            for k in 0..parts {
++                let slot = (head + parts - k) % parts;
++                for b in 0..HALF_BINS {
++                    ring[slot * HALF_BINS + b].mul_add_to(irp[k * HALF_BINS + b], &mut buf[b]);
++                }
++            }
++            head = (head + 1) % parts;
++            buf[HALF_BINS] = Complex::ZERO;
++            for b in 1..HALF_BINS {
++                buf[FFT_SIZE - b] = buf[b].conj();
++            }
++            fft(&mut buf, true);
++            let step = (gains[1] - gains[0]) / BLOCK_SIZE as f32;
++            for i in 0..BLOCK_SIZE {
++                let want = buf[BLOCK_SIZE + i].re * IFFT_SCALE * (gains[0] + step * i as f32);
++                worst = worst.max((output[i] - want).abs());
++            }
++        }
++        assert!(worst < 1e-4, "largest difference {worst}");
++    }
++
++    /// Ice Grammy's laptop: convolution speed and a checksum of its output, to
++    /// compare builds and changes
++    /// (`cargo test --release -p larp-hle bench_convolution -- --ignored --nocapture`).
++    #[test]
++    #[ignore]
++    fn bench_convolution() {
++        let mut seed = 7u32;
++        let mut rnd = move || {
++            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (seed >> 8) as f32 / 16_777_216.0 - 0.5
++        };
++        let ir: Vec<f32> = (0..48 * FFT_SIZE).map(|_| rnd() * 0.01).collect();
++        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
++        let mut conv = ConvolutionState::from_desc(&desc).unwrap();
++        let input: Vec<f32> = (0..BLOCK_SIZE).map(|_| rnd()).collect();
++        let mut output = vec![0.0f32; BLOCK_SIZE];
++        let mut sum = 0.0f64;
++        for _ in 0..64 {
++            conv.process(&input, &mut output, [1.0, 1.0]);
++            sum += output.iter().map(|&x| f64::from(x).abs()).sum::<f64>();
++        }
++        let mut best = f64::MAX;
++        for _ in 0..7 {
++            let t = std::time::Instant::now();
++            for _ in 0..200 {
++                conv.process(std::hint::black_box(&input), &mut output, [1.0, 1.0]);
++            }
++            best = best.min(t.elapsed().as_secs_f64());
++        }
++        println!("convolution (48 partitions): {:.2} us per block, checksum {sum:.4}", best * 1e6 / 200.0);
++        let mut buf = Box::new([Complex::ZERO; FFT_SIZE]);
++        let t = std::time::Instant::now();
++        for _ in 0..2000 {
++            fft(std::hint::black_box(&mut buf), false);
++        }
++        println!("fft 2048: {:.2} us", t.elapsed().as_secs_f64() * 1e6 / 2000.0);
++    }
++
+     #[test]
+     fn convolution_bin_scale_and_gain_ramp() {
+         let mut ir = vec![0.0f32; FFT_SIZE];
+@@ -674,77 +825,4 @@ mod tests {
+ 
+         assert_eq!(XDspDisconnect(dsp), S_OK);
+     }
+-
+-    #[test]
+-    fn fft_roundtrip_and_multi_partition_wrap_match_reference() {
+-        let mut re = [0.0f32; FFT_SIZE];
+-        let mut im = [0.0f32; FFT_SIZE];
+-        let orig_re: [f32; FFT_SIZE] = std::array::from_fn(|i| ((i * 17) as f32 * 0.031).sin());
+-        let orig_im: [f32; FFT_SIZE] = std::array::from_fn(|i| ((i * 11) as f32 * 0.019).cos() * 0.5);
+-        re.copy_from_slice(&orig_re);
+-        im.copy_from_slice(&orig_im);
+-
+-        fft(&mut re, &mut im, false);
+-        fft(&mut re, &mut im, true);
+-        let inv_n = 1.0 / (FFT_SIZE as f32);
+-        for i in 0..FFT_SIZE {
+-            let err_re = (re[i] * inv_n - orig_re[i]).abs();
+-            let err_im = (im[i] * inv_n - orig_im[i]).abs();
+-            assert!(err_re < 1e-4 && err_im < 1e-4, "roundtrip mismatch at {i}: {err_re}, {err_im}");
+-        }
+-
+-        // 3 partitions: process 5 blocks so ring_head wraps completely twice and exercises split_at.
+-        let partitions = 3usize;
+-        let ir: Vec<f32> = (0..partitions * FFT_SIZE)
+-            .map(|i| ((i % 97) as f32 - 48.0) * 0.002)
+-            .collect();
+-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+-        let mut conv = ConvolutionState::from_desc(&desc).expect("3-partition convolution");
+-
+-        let mut ref_ring_re = vec![0.0f32; partitions * HALF_BINS];
+-        let mut ref_ring_im = vec![0.0f32; partitions * HALF_BINS];
+-        for step in 0..5usize {
+-            let input: Vec<f32> = (0..BLOCK_SIZE)
+-                .map(|i| (((step * BLOCK_SIZE + i) as f32) * 0.07).sin() * 0.5)
+-                .collect();
+-            let mut got = vec![0.0f32; BLOCK_SIZE];
+-            conv.process(&input, &mut got, [0.5, 1.0]);
+-
+-            let mut x_re = [0.0f32; FFT_SIZE];
+-            let mut x_im = [0.0f32; FFT_SIZE];
+-            x_re[..BLOCK_SIZE].copy_from_slice(&input);
+-            fft(&mut x_re, &mut x_im, false);
+-            let head = step % partitions;
+-            ref_ring_re[head * HALF_BINS..(head + 1) * HALF_BINS].copy_from_slice(&x_re[..HALF_BINS]);
+-            ref_ring_im[head * HALF_BINS..(head + 1) * HALF_BINS].copy_from_slice(&x_im[..HALF_BINS]);
+-
+-            x_re.fill(0.0);
+-            x_im.fill(0.0);
+-            for k in 0..partitions {
+-                let slot = (head + partitions - k) % partitions;
+-                for b in 0..HALF_BINS {
+-                    let xr = ref_ring_re[slot * HALF_BINS + b];
+-                    let xi = ref_ring_im[slot * HALF_BINS + b];
+-                    let ir_re = ir[k * FFT_SIZE + 2 * b];
+-                    let ir_im = ir[k * FFT_SIZE + 2 * b + 1];
+-                    x_re[b] += xr * ir_re - xi * ir_im;
+-                    x_im[b] += xr * ir_im + xi * ir_re;
+-                }
+-            }
+-            for b in 1..HALF_BINS {
+-                x_re[FFT_SIZE - b] = x_re[b];
+-                x_im[FFT_SIZE - b] = -x_im[b];
+-            }
+-            fft(&mut x_re, &mut x_im, true);
+-            for i in 0..BLOCK_SIZE {
+-                let gain = 0.5 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+-                let expected = x_re[BLOCK_SIZE + i] * IFFT_SCALE * gain;
+-                assert!(
+-                    (got[i] - expected).abs() < 1e-4,
+-                    "step {step} sample {i}: got {}, expected {expected}",
+-                    got[i]
+-                );
+-            }
+-        }
+-    }
+ }
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 9a66c06..402fe6f 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
+ use larp_gpu::mips::Destination;
+ 
+ mod destinations;
++mod ram;
+ mod stats;
+ mod store;
+ 
+@@ -515,7 +516,10 @@ fn scheduler() -> Option<&'static Scheduler> {
+             .filter(|i| {
+                 std::thread::Builder::new()
+                     .name(format!("dstorage {i}"))
+-                    .spawn(|| work(scheduler))
++                    .spawn(|| {
++                        lower_priority();
++                        work(scheduler)
++                    })
+                     .is_ok()
+             })
+             .count();
+@@ -526,6 +530,26 @@ fn scheduler() -> Option<&'static Scheduler> {
+     Some(scheduler)
+ }
+ 
++/// (Ice Grammy) `LARP_DSTORAGE_PRIORITY=below`: the workers run below normal
++/// priority, so when every core is busy the title's threads (which make
++/// the frame) go first and the reads and decodes wait a little. In the
++/// city the workers' inflate and copies were about two cores' worth.
++fn lower_priority() {
++    static BELOW: OnceLock<bool> = OnceLock::new();
++    let below = *BELOW.get_or_init(|| {
++        let on = std::env::var("LARP_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("below"));
++        if on {
++            tracing::info!("dstorage: workers below normal priority (LARP_DSTORAGE_PRIORITY)");
++        }
++        on
++    });
++    if below {
++        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
++        // SAFETY: the current thread's pseudo handle.
++        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
++    }
++}
++
+ impl Scheduler {
+     fn lock(&self) -> MutexGuard<'_, Lanes> {
+         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+@@ -569,6 +593,7 @@ fn work(scheduler: &'static Scheduler) {
+         };
+         drop(lanes);
+         stats::started(job.queued);
++        let busy_from = std::time::Instant::now();
+         let result = execute(&job.request, job.into.as_ref());
+         // Release source staging budget before synchronous mip landing so another
+         // queued read can enter staging without waiting on GPU upload scheduling.
+@@ -579,6 +604,7 @@ fn work(scheduler: &'static Scheduler) {
+                 scheduler.work.notify_all();
+             }
+         }
++        larp_gpu::hitch::STREAM_BUSY_US.fetch_add(busy_from.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+         // A read into a mip handle's transient buffer: its bytes are in
+         // (or failed), and the buffer it completes is detiled and its copy
+         // queued here, before the status entry after it is written
+@@ -1105,6 +1131,19 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+         .map_err(|hr| fail(hr, "copying"));
+     }
+     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
++    // (Ice Grammy) The RAM cache ([`ram`]): the same request decoded before is
++    // one copy, with no read and no decode.
++    let ram_key = ram::key(request, file_id(request));
++    if let Some(bytes) = ram_key.as_ref().and_then(ram::get) {
++        let n = bytes.len().min(size);
++        stats::timed(Phase::Write, || {
++            into_destination(request, into, size, |out| {
++                out[..n].copy_from_slice(&bytes[..n]);
++                Ok(n)
++            })
++        })?;
++        return Ok(Served::Stored);
++    }
+     // The store: a BCPack request from a file it holds is written from
+     // there, through the same destination path as a decode.
+     let wanted = store::wanted(request, file_id(request));
+@@ -1122,6 +1161,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+         stats::timed(Phase::Write, || {
+             into_destination(request, into, size, |out| {
+                 out[..n].copy_from_slice(&bytes[..n]);
++                if let Some(k) = ram_key {
++                    ram::put(k, &out[..n]);
++                }
+                 Ok(n)
+             })
+         })?;
+@@ -1135,6 +1177,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+             if let Some(wanted) = &wanted {
+                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+             }
++            if let Some(k) = ram_key {
++                ram::put(k, &out[..n]);
++            }
+             Ok(n)
+         })
+     })?;
+diff --git a/crates/larp-hle/src/modules/dstorage/ram.rs b/crates/larp-hle/src/modules/dstorage/ram.rs
+new file mode 100644
+index 0000000..8aad640
+--- /dev/null
++++ b/crates/larp-hle/src/modules/dstorage/ram.rs
+@@ -0,0 +1,150 @@
++//! (Ice Grammy) A RAM cache of decoded requests: the bytes a compressed request
++//! from a file decoded to (zlib and/or BCPack), kept in memory so the same
++//! request again is one copy, with no file read, no inflate and no BCPack
++//! decode. The world streams the same chunks again as the player turns and
++//! drives back and forth; their inflate was most of a core in the city.
++//!
++//! `LARP_DSTORAGE_RAM_MB` sets its size (0 or unset: off). The least
++//! recently used entries go when it is full. Keyed as the disk store is
++//! (`store::key_bytes`: file path, size, time, offset and sizes), so a
++//! changed file never serves old bytes. Every 30 s it says its hits.
++
++use std::collections::{BTreeMap, HashMap};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex, OnceLock};
++
++use super::store::{self, FileId};
++use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
++
++type Key = [u8; 48];
++
++/// Entries over this are not kept (one would push out too many others).
++const LARGEST: usize = 16 << 20;
++
++struct Cache {
++    map: HashMap<Key, (Arc<[u8]>, u64)>,
++    /// Use tick to key, oldest first.
++    order: BTreeMap<u64, Key>,
++    tick: u64,
++    bytes: u64,
++}
++
++static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
++
++static HITS: AtomicU64 = AtomicU64::new(0);
++static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
++static MISSES: AtomicU64 = AtomicU64::new(0);
++static DROPPED: AtomicU64 = AtomicU64::new(0);
++static LAST_SAID: AtomicU64 = AtomicU64::new(0);
++
++/// The cache's size in bytes (0: off).
++fn cap() -> u64 {
++    static CAP: OnceLock<u64> = OnceLock::new();
++    *CAP.get_or_init(|| {
++        let mb = std::env::var("LARP_DSTORAGE_RAM_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(0)
++            .min(16 << 10);
++        if mb > 0 {
++            tracing::info!(mb, "dstorage: decoded requests kept in RAM (LARP_DSTORAGE_RAM_MB)");
++        }
++        mb << 20
++    })
++}
++
++/// The cache's key for a request it can serve or keep: compressed, from a
++/// file it can tell apart, not too large.
++pub(super) fn key(request: &Request, file: Option<&FileId>) -> Option<Key> {
++    if request.options & (ZLIB | BCPACK) == 0 || request.options & MEMORY_SOURCE != 0 {
++        return None;
++    }
++    if request.destination_size as usize > LARGEST || cap() == 0 {
++        return None;
++    }
++    Some(store::key_bytes(file?, request))
++}
++
++/// The decoded bytes of `key`, if kept.
++pub(super) fn get(key: &Key) -> Option<Arc<[u8]>> {
++    let found = {
++        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
++        let cache = guard.as_mut()?;
++        cache.tick += 1;
++        let tick = cache.tick;
++        match cache.map.get_mut(key) {
++            Some((bytes, used)) => {
++                cache.order.remove(used);
++                *used = tick;
++                cache.order.insert(tick, *key);
++                Some(bytes.clone())
++            }
++            None => None,
++        }
++    };
++    match &found {
++        Some(b) => {
++            HITS.fetch_add(1, Relaxed);
++            HIT_BYTES.fetch_add(b.len() as u64, Relaxed);
++        }
++        None => {
++            MISSES.fetch_add(1, Relaxed);
++        }
++    }
++    say_now_and_then();
++    found
++}
++
++/// Keeps `bytes` as `key`'s, dropping the least recently used to fit.
++pub(super) fn put(key: Key, bytes: &[u8]) {
++    let cap = cap();
++    if cap == 0 || bytes.len() > LARGEST {
++        return;
++    }
++    let bytes: Arc<[u8]> = Arc::from(bytes);
++    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
++    let cache = guard.get_or_insert_with(|| Cache {
++        map: HashMap::new(),
++        order: BTreeMap::new(),
++        tick: 0,
++        bytes: 0,
++    });
++    if cache.map.contains_key(&key) {
++        return;
++    }
++    cache.tick += 1;
++    let tick = cache.tick;
++    cache.bytes += bytes.len() as u64;
++    cache.map.insert(key, (bytes, tick));
++    cache.order.insert(tick, key);
++    while cache.bytes > cap {
++        let Some((_, old)) = cache.order.pop_first() else { break };
++        if let Some((b, _)) = cache.map.remove(&old) {
++            cache.bytes -= b.len() as u64;
++            DROPPED.fetch_add(1, Relaxed);
++        }
++    }
++}
++
++/// Every 30 s: the hits and misses since the last time, and the size.
++fn say_now_and_then() {
++    static START: OnceLock<std::time::Instant> = OnceLock::new();
++    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
++    let last = LAST_SAID.load(Relaxed);
++    if now < last + 30_000 || LAST_SAID.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    let (hits, misses) = (HITS.swap(0, Relaxed), MISSES.swap(0, Relaxed));
++    let hit_mb = HIT_BYTES.swap(0, Relaxed) as f64 / 1e6;
++    let dropped = DROPPED.swap(0, Relaxed);
++    let (entries, mb) = CACHE
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_ref()
++        .map_or((0, 0.0), |c| (c.map.len(), c.bytes as f64 / 1e6));
++    let rate = if hits + misses == 0 { 0.0 } else { hits as f64 * 100.0 / (hits + misses) as f64 };
++    tracing::info!(
++        "dstorage RAM cache: over 30 s {hits} hits ({hit_mb:.0} MB not read nor decoded), {misses} misses, \
++         {rate:.0}% hits; {dropped} dropped; holds {entries} entries, {mb:.0} MB"
++    );
++}
+diff --git a/crates/larp-hle/src/modules/dstorage/store.rs b/crates/larp-hle/src/modules/dstorage/store.rs
+index 53a5cc3..a916b25 100644
+--- a/crates/larp-hle/src/modules/dstorage/store.rs
++++ b/crates/larp-hle/src/modules/dstorage/store.rs
+@@ -537,6 +537,12 @@ impl Key {
+     }
+ }
+ 
++/// The store's key bytes for a request from `file`, for the RAM cache
++/// (`super::ram`): what decides the decoded bytes.
++pub(crate) fn key_bytes(file: &FileId, request: &Request) -> [u8; KEY] {
++    Key::of(file, request).0
++}
++
+ /// A request the store could serve or keep.
+ pub(crate) struct Wanted<'a> {
+     key: Key,
+diff --git a/crates/larp-tracy/Cargo.toml b/crates/larp-tracy/Cargo.toml
+index a6508e7..8a953af 100644
+--- a/crates/larp-tracy/Cargo.toml
++++ b/crates/larp-tracy/Cargo.toml
+@@ -30,6 +30,8 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation
+ [features]
+ # The layer is a Tracy client (`docs` in `src/lib.rs`).
+ tracy = ["dep:tracy-client", "dep:tracy-client-sys", "dep:windows-sys"]
++# Sampled call stacks and context switches (ETW: run as administrator), Windows only.
++sampling = ["tracy", "tracy-client/sampling", "tracy-client/system-tracing", "tracy-client/context-switch-tracing", "tracy-client/callstack-inlines"]
+ 
+ [lints]
+ workspace = true
