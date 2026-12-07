@@ -11,14 +11,15 @@
 //! Switches that can change mid-run (each checks what it holds before using
 //! it): `caches` (the opt-in lookup caches), `helpers` (the heap pass's
 //! helper threads), `ram` (hits of the dstorage RAM cache; it keeps filling
-//! while off) and `prewarm` (the listed pipelines' pause while the title's
-//! frames are slow).
+//! while off), `prewarm` (the listed pipelines' pause while the title's
+//! frames are slow) and `skip` (heap pass helpers leave a slot whose lock
+//! is held for the end of their share instead of waiting).
 
 use std::sync::OnceLock;
 use std::time::Instant;
 
 /// The switches `LARP_AB` may name.
-pub const KNOWN: &[&str] = &["caches", "helpers", "ram", "prewarm"];
+pub const KNOWN: &[&str] = &["caches", "helpers", "ram", "prewarm", "skip"];
 
 struct Ab {
     start: Instant,

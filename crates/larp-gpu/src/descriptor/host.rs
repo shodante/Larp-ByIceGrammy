@@ -1689,6 +1689,10 @@ impl HostHeap {
             return None;
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
+        // Ice Grammy: only the first making of a helper's look may leave its slot
+        // (`crate::heappool::share`); any other making inside it waits.
+        #[cfg(not(feature = "diagnostics"))]
+        let may_leave = crate::heappool::take_no_wait();
         // Cambio (Ice Grammy): la espera por el candado, cuando otro hilo lo tiene, se suma para el
         // registro de tirones (crate::hitch::HEAP_PARTS[8] y [9]); sin espera no se mide nada.
         #[cfg(not(feature = "diagnostics"))]
@@ -1696,6 +1700,13 @@ impl HostHeap {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
+                // Ice Grammy: a heap pass helper with the skip on (`crate::heappool::skip_on`)
+                // leaves the slot for the end of its share instead of waiting. Nothing
+                // was read or changed yet, so trying again later is the same look.
+                if may_leave {
+                    crate::heappool::mark_left();
+                    return None;
+                }
                 let t = std::time::Instant::now();
                 let g = stripe.lock().unwrap_or_else(|e| e.into_inner());
                 use std::sync::atomic::Ordering::Relaxed;
